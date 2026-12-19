@@ -1,0 +1,660 @@
+use std::path::PathBuf;
+use std::process::Stdio;
+
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::Command;
+use tokio::sync::{mpsc, oneshot};
+
+use crate::model::{
+    classify_log_line, FfufEndpoint, LogLevel, NucleiFinding, StageId, StepStatus, TailscaleState,
+};
+use crate::parser::{extract_api_routes, parse_ffuf_json, parse_nuclei_jsonl, parse_tor_check};
+
+#[derive(Debug)]
+pub enum RunnerEvent {
+    Log(StageId, LogLevel, String),
+    StepUpdate {
+        stage: StageId,
+        step_idx: usize,
+        status: StepStatus,
+        detail: Option<String>,
+    },
+    StageStatus {
+        stage: StageId,
+        status: StepStatus,
+    },
+    TailscaleUpdated(TailscaleState),
+    TorIpUpdated(String),
+    LanIsolatedUpdated(bool),
+    SpaFallbackUpdated(u64),
+    FfufResults(Vec<FfufEndpoint>),
+    MainJsRoutes(Vec<String>),
+    NucleiResults(Vec<NucleiFinding>),
+    RequestTailscalePrompt(oneshot::Sender<bool>),
+    RequestSudoPassword(oneshot::Sender<Option<String>>),
+    StageFinished(StageId),
+}
+
+pub struct RunnerContext {
+    pub scheme: String,
+    pub target: String,
+    pub scan_dir: String,
+    pub tx: mpsc::UnboundedSender<RunnerEvent>,
+    pub sudo_password: Option<String>,
+}
+
+impl RunnerContext {
+    fn base_url(&self) -> String {
+        format!("{}://{}", self.scheme, self.target)
+    }
+
+    fn log(&self, stage: StageId, level: LogLevel, msg: impl Into<String>) {
+        let _ = self.tx.send(RunnerEvent::Log(stage, level, msg.into()));
+    }
+
+    fn step(&self, stage: StageId, step_idx: usize, status: StepStatus, detail: Option<String>) {
+        let _ = self.tx.send(RunnerEvent::StepUpdate {
+            stage,
+            step_idx,
+            status,
+            detail,
+        });
+    }
+
+    fn stage_status(&self, stage: StageId, status: StepStatus) {
+        let _ = self.tx.send(RunnerEvent::StageStatus { stage, status });
+    }
+
+    async fn run_cmd(
+        &self,
+        stage: StageId,
+        program: &str,
+        args: &[&str],
+        stdin_data: Option<&str>,
+    ) -> Result<(i32, String, String), String> {
+        let cmd_str = if args.is_empty() {
+            program.to_string()
+        } else {
+            format!("{} {}", program, args.join(" "))
+        };
+        self.log(stage, LogLevel::Debug, format!("$ {cmd_str}"));
+
+        let mut cmd = Command::new(program);
+        cmd.args(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        if stdin_data.is_some() {
+            cmd.stdin(Stdio::piped());
+        } else {
+            cmd.stdin(Stdio::null());
+        }
+
+        if let Some(home) = dirs::home_dir() {
+            let current_path = std::env::var("PATH").unwrap_or_default();
+            let extra = format!(
+                "{}:{}:{}",
+                home.join("go/bin").display(),
+                home.join(".local/bin").display(),
+                current_path
+            );
+            cmd.env("PATH", extra);
+        }
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("Failed to spawn '{program}': {e}"))?;
+
+        if let Some(input) = stdin_data {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(input.as_bytes()).await;
+                let _ = stdin.flush().await;
+            }
+        }
+
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let tx_out = self.tx.clone();
+        let tx_err = self.tx.clone();
+
+        let out_handle = tokio::spawn(async move {
+            let mut buf = String::new();
+            if let Some(out) = stdout {
+                let mut lines = BufReader::new(out).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let lvl = classify_log_line(&line);
+                    let _ = tx_out.send(RunnerEvent::Log(stage, lvl, line.clone()));
+                    buf.push_str(&line);
+                    buf.push('\n');
+                }
+            }
+            buf
+        });
+
+        let err_handle = tokio::spawn(async move {
+            let mut buf = String::new();
+            if let Some(err) = stderr {
+                let mut lines = BufReader::new(err).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let lvl = classify_log_line(&line);
+                    let _ = tx_err.send(RunnerEvent::Log(stage, lvl, line.clone()));
+                    buf.push_str(&line);
+                    buf.push('\n');
+                }
+            }
+            buf
+        });
+
+        let status = child
+            .wait()
+            .await
+            .map_err(|e| format!("Wait failed for '{program}': {e}"))?;
+        let captured_out = out_handle.await.unwrap_or_default();
+        let captured_err = err_handle.await.unwrap_or_default();
+
+        Ok((status.code().unwrap_or(-1), captured_out, captured_err))
+    }
+
+    async fn run_sudo(&mut self, stage: StageId, args: &[&str]) -> Result<i32, String> {
+        let mut non_interactive = vec!["-n"];
+        non_interactive.extend_from_slice(args);
+        if let Ok((0, _, _)) = self.run_cmd(stage, "sudo", &non_interactive, None).await {
+            return Ok(0);
+        }
+
+        if self.sudo_password.is_none() {
+            let (tx_pw, rx_pw) = oneshot::channel();
+            let _ = self.tx.send(RunnerEvent::RequestSudoPassword(tx_pw));
+            if let Ok(pw_opt) = rx_pw.await {
+                self.sudo_password = pw_opt;
+            }
+        }
+
+        let Some(pw) = self.sudo_password.clone() else {
+            return Err("sudo cancelled by user".to_string());
+        };
+
+        let mut with_stdin = vec!["-S", "-p", ""];
+        with_stdin.extend_from_slice(args);
+        let input = format!("{pw}\n");
+        let (code, _, _) = self.run_cmd(stage, "sudo", &with_stdin, Some(&input)).await?;
+        Ok(code)
+    }
+}
+
+pub async fn run_stage(mut ctx: RunnerContext, stage: StageId) {
+    ctx.stage_status(stage, StepStatus::Running);
+    let _ = tokio::fs::create_dir_all(&ctx.scan_dir).await;
+
+    match stage {
+        StageId::PreFlight => run_preflight(&mut ctx).await,
+        StageId::Recon => run_recon(&ctx).await,
+        StageId::EndpointDiscovery => run_endpoint_discovery(&ctx).await,
+        StageId::VulnScanning => run_vuln_scanning(&ctx).await,
+        StageId::ManualTests => run_manual_tests(&ctx).await,
+        StageId::ServerSideVerification => {
+            ctx.log(
+                stage,
+                LogLevel::Info,
+                "Server-Side Verification is manual: check EC2 Nginx, AWS WAF, and Fail2Ban, then mark items done.",
+            );
+            ctx.step(stage, 0, StepStatus::Running, Some("Awaiting checklist".into()));
+        }
+        StageId::Cleanup => run_cleanup(&mut ctx).await,
+    }
+
+    let _ = ctx.tx.send(RunnerEvent::StageFinished(stage));
+}
+
+async fn run_preflight(ctx: &mut RunnerContext) {
+    let stage = StageId::PreFlight;
+
+    ctx.step(stage, 0, StepStatus::Running, None);
+    let has_tmux = ctx.run_cmd(stage, "tmux", &["has-session", "-t", "aws-test"], None).await;
+    match has_tmux {
+        Ok((0, _, _)) => {
+            ctx.log(stage, LogLevel::Info, "tmux session 'aws-test' already exists ✓");
+            ctx.step(stage, 0, StepStatus::Done, Some("aws-test active".into()));
+        }
+        Ok(_) => match ctx.run_cmd(stage, "tmux", &["new-session", "-d", "-s", "aws-test"], None).await {
+            Ok((0, _, _)) => {
+                ctx.log(stage, LogLevel::Info, "Created detached tmux session 'aws-test' ✓");
+                ctx.step(stage, 0, StepStatus::Done, Some("aws-test created".into()));
+            }
+            Ok((c, _, _)) => {
+                ctx.log(stage, LogLevel::Warn, format!("tmux exited with code {c}"));
+                ctx.step(stage, 0, StepStatus::Warn, Some(format!("exit {c}")));
+            }
+            Err(e) => {
+                ctx.log(stage, LogLevel::Error, e);
+                ctx.step(stage, 0, StepStatus::Failed, Some("tmux missing".into()));
+            }
+        },
+        Err(e) => {
+            ctx.log(stage, LogLevel::Error, e);
+            ctx.step(stage, 0, StepStatus::Failed, Some("tmux missing".into()));
+        }
+    }
+
+    if let Ok((0, out, _)) = ctx.run_cmd(stage, "tailscale", &["status"], None).await {
+        let state = if out.to_ascii_lowercase().contains("stopped") {
+            TailscaleState::Down
+        } else {
+            TailscaleState::Up
+        };
+        let _ = ctx.tx.send(RunnerEvent::TailscaleUpdated(state));
+    }
+
+    ctx.step(stage, 1, StepStatus::Running, Some("Awaiting [y/N]".into()));
+    let (tx_ans, rx_ans) = oneshot::channel();
+    let _ = ctx.tx.send(RunnerEvent::RequestTailscalePrompt(tx_ans));
+    let turn_off = rx_ans.await.unwrap_or(false);
+    if turn_off {
+        match ctx.run_sudo(stage, &["tailscale", "down"]).await {
+            Ok(0) => {
+                let _ = ctx.tx.send(RunnerEvent::TailscaleUpdated(TailscaleState::Down));
+                ctx.log(stage, LogLevel::Info, "Tailscale disabled for test ✓");
+                ctx.step(stage, 1, StepStatus::Done, Some("Tailscale DOWN".into()));
+            }
+            Ok(c) => {
+                ctx.log(stage, LogLevel::Warn, format!("sudo tailscale down exited {c}"));
+                ctx.step(stage, 1, StepStatus::Warn, Some("Still UP".into()));
+            }
+            Err(e) => {
+                ctx.log(stage, LogLevel::Warn, format!("Tailscale kept up: {e}"));
+                ctx.step(stage, 1, StepStatus::Warn, Some("Tailscale still up ⚠".into()));
+            }
+        }
+    } else {
+        let _ = ctx.tx.send(RunnerEvent::TailscaleUpdated(TailscaleState::Up));
+        ctx.log(stage, LogLevel::Warn, "Tailscale kept UP during test ⚠");
+        ctx.step(stage, 1, StepStatus::Warn, Some("Tailscale still up ⚠".into()));
+    }
+
+    ctx.step(stage, 2, StepStatus::Running, None);
+    match ctx.run_cmd(stage, "ping", &["-c", "1", "-W", "2", "192.168.1.113"], None).await {
+        Ok((0, _, _)) => {
+            let _ = ctx.tx.send(RunnerEvent::LanIsolatedUpdated(false));
+            ctx.log(stage, LogLevel::Warn, "LAN NOT isolated ⚠ (192.168.1.113 reachable)");
+            ctx.step(stage, 2, StepStatus::Warn, Some("LAN NOT isolated ⚠".into()));
+        }
+        Ok(_) => {
+            let _ = ctx.tx.send(RunnerEvent::LanIsolatedUpdated(true));
+            ctx.log(stage, LogLevel::Info, "LAN isolated ✓");
+            ctx.step(stage, 2, StepStatus::Done, Some("LAN isolated ✓".into()));
+        }
+        Err(e) => {
+            ctx.log(stage, LogLevel::Error, e);
+            ctx.step(stage, 2, StepStatus::Failed, None);
+        }
+    }
+
+    ctx.step(stage, 3, StepStatus::Running, None);
+    match ctx
+        .run_cmd(
+            stage,
+            "proxychains4",
+            &["-q", "curl", "-s", "--max-time", "15", "https://check.torproject.org/api/ip"],
+            None,
+        )
+        .await
+    {
+        Ok((0, out, _)) => {
+            if let Some((true, ip)) = parse_tor_check(&out) {
+                let _ = ctx.tx.send(RunnerEvent::TorIpUpdated(ip.clone()));
+                ctx.log(stage, LogLevel::Info, format!("Tor active ✓ Exit IP: {ip}"));
+                ctx.step(stage, 3, StepStatus::Done, Some(format!("Tor active ✓ ({ip})")));
+                ctx.stage_status(stage, StepStatus::Done);
+            } else {
+                ctx.log(stage, LogLevel::Error, format!("Tor check failed: {out}"));
+                ctx.step(stage, 3, StepStatus::Failed, Some("Not Tor".into()));
+                ctx.stage_status(stage, StepStatus::Failed);
+            }
+        }
+        Ok((c, _, _)) => {
+            ctx.log(stage, LogLevel::Error, format!("Tor check exited {c}"));
+            ctx.step(stage, 3, StepStatus::Failed, Some(format!("exit {c}")));
+            ctx.stage_status(stage, StepStatus::Failed);
+        }
+        Err(e) => {
+            ctx.log(stage, LogLevel::Error, e);
+            ctx.step(stage, 3, StepStatus::Failed, None);
+            ctx.stage_status(stage, StepStatus::Failed);
+        }
+    }
+}
+
+async fn run_recon(ctx: &RunnerContext) {
+    let stage = StageId::Recon;
+    let nmap_out = format!("{}/nmap.txt", ctx.scan_dir);
+    let whatweb_out = format!("{}/whatweb.txt", ctx.scan_dir);
+    let httpx_out = format!("{}/httpx.txt", ctx.scan_dir);
+    let url = ctx.base_url();
+    let host_only = ctx.target.split(':').next().unwrap_or(&ctx.target);
+
+    ctx.step(stage, 0, StepStatus::Running, None);
+    let r1 = ctx
+        .run_cmd(
+            stage,
+            "proxychains4",
+            &["nmap", "-sT", "-Pn", "-n", "-p", "80,443", "-oN", &nmap_out, host_only],
+            None,
+        )
+        .await;
+    match r1 {
+        Ok((0, ref out, ref err)) => {
+            if out.contains("0 hosts up") || err.contains("No targets were specified") {
+                ctx.step(stage, 0, StepStatus::Failed, Some("0 hosts scanned".into()));
+            } else {
+                ctx.step(stage, 0, StepStatus::Done, None);
+            }
+        }
+        _ => mark_simple_step(ctx, stage, 0, r1.map(|(c, _, _)| c)),
+    }
+
+    ctx.step(stage, 1, StepStatus::Running, None);
+    let r2 = ctx.run_cmd(stage, "proxychains4", &["whatweb", &url], None).await;
+    match r2 {
+        Ok((0, ref out, ref err)) => {
+            if err.contains("ERROR Opening") || out.trim().is_empty() {
+                ctx.step(stage, 1, StepStatus::Failed, Some("whatweb error".into()));
+            } else {
+                let _ = tokio::fs::write(&whatweb_out, out).await;
+                ctx.step(stage, 1, StepStatus::Done, None);
+            }
+        }
+        _ => mark_simple_step(ctx, stage, 1, r2.map(|(c, _, _)| c)),
+    }
+
+    ctx.step(stage, 2, StepStatus::Running, None);
+    let r3 = ctx
+        .run_cmd(
+            stage,
+            "httpx",
+            &[
+                "-http-proxy",
+                "socks5://127.0.0.1:9050",
+                "-title",
+                "-tech-detect",
+                "-status-code",
+                "-web-server",
+                "-o",
+                &httpx_out,
+            ],
+            Some(&format!("{url}\n")),
+        )
+        .await;
+    mark_simple_step(ctx, stage, 2, r3.map(|(c, _, _)| c));
+
+    ctx.stage_status(stage, StepStatus::Done);
+}
+
+async fn run_endpoint_discovery(ctx: &RunnerContext) {
+    let stage = StageId::EndpointDiscovery;
+    let url = ctx.base_url();
+
+    ctx.step(stage, 0, StepStatus::Running, None);
+    let probe_url = format!("{url}/nonexistent-route-check");
+    let mut fallback_len = 0u64;
+    if let Ok((0, out, _)) = ctx
+        .run_cmd(stage, "proxychains4", &["-q", "curl", "-s", "--max-time", "15", &probe_url], None)
+        .await
+    {
+        fallback_len = out.len() as u64;
+        let _ = ctx.tx.send(RunnerEvent::SpaFallbackUpdated(fallback_len));
+        ctx.log(stage, LogLevel::Info, format!("SPA fallback size: {fallback_len} bytes ✓"));
+        ctx.step(stage, 0, StepStatus::Done, Some(format!("{fallback_len} bytes")));
+    } else {
+        ctx.step(stage, 0, StepStatus::Warn, Some("Fallback unknown".into()));
+    }
+
+    ctx.step(stage, 1, StepStatus::Running, None);
+    let wordlist = find_wordlist();
+    if let Some(wl) = wordlist {
+        let ffuf_target = format!("{url}/FUZZ");
+        let ffuf_out = format!("{}/ffuf.json", ctx.scan_dir);
+        let fs_str = fallback_len.to_string();
+        let mut args = vec![
+            "-x",
+            "socks5://127.0.0.1:9050",
+            "-u",
+            &ffuf_target,
+            "-w",
+            &wl,
+            "-t",
+            "5",
+            "-o",
+            &ffuf_out,
+            "-of",
+            "json",
+        ];
+        if fallback_len > 0 {
+            args.extend_from_slice(&["-fs", &fs_str]);
+        }
+        let res = ctx.run_cmd(stage, "ffuf", &args, None).await;
+        if let Ok(raw) = tokio::fs::read_to_string(&ffuf_out).await {
+            if let Ok(parsed) = parse_ffuf_json(&raw) {
+                ctx.log(stage, LogLevel::Info, format!("Parsed {} ffuf endpoints ✓", parsed.len()));
+                let _ = ctx.tx.send(RunnerEvent::FfufResults(parsed));
+            }
+        }
+        mark_simple_step(ctx, stage, 1, res.map(|(c, _, _)| c));
+    } else {
+        ctx.log(stage, LogLevel::Warn, "SecLists common.txt not found; skipping ffuf");
+        ctx.step(stage, 1, StepStatus::Warn, Some("Wordlist missing".into()));
+    }
+
+    ctx.step(stage, 2, StepStatus::Running, None);
+    if let Ok((0, html, _)) = ctx
+        .run_cmd(stage, "proxychains4", &["-q", "curl", "-s", "--max-time", "15", &url], None)
+        .await
+    {
+        if let Some(js_name) = find_main_js(&html) {
+            let js_url = format!("{url}/{js_name}");
+            if let Ok((0, js_body, _)) = ctx
+                .run_cmd(stage, "proxychains4", &["-q", "curl", "-s", "--max-time", "20", &js_url], None)
+                .await
+            {
+                let routes = extract_api_routes(&js_body);
+                ctx.log(stage, LogLevel::Info, format!("Extracted {} routes from {js_name} ✓", routes.len()));
+                let _ = ctx.tx.send(RunnerEvent::MainJsRoutes(routes));
+                ctx.step(stage, 2, StepStatus::Done, Some(js_name));
+            } else {
+                ctx.step(stage, 2, StepStatus::Failed, Some("Fetch main.js failed".into()));
+            }
+        } else {
+            ctx.step(stage, 2, StepStatus::Warn, Some("No main.js found".into()));
+        }
+    } else {
+        ctx.step(stage, 2, StepStatus::Failed, None);
+    }
+
+    ctx.stage_status(stage, StepStatus::Done);
+}
+
+async fn run_vuln_scanning(ctx: &RunnerContext) {
+    let stage = StageId::VulnScanning;
+    let url = ctx.base_url();
+    let nuclei_out = format!("{}/nuclei.jsonl", ctx.scan_dir);
+    let nikto_out = format!("{}/nikto.txt", ctx.scan_dir);
+
+    ctx.step(stage, 0, StepStatus::Running, None);
+    let r1 = ctx
+        .run_cmd(
+            stage,
+            "nuclei",
+            &[
+                "-proxy",
+                "socks5://127.0.0.1:9050",
+                "-u",
+                &url,
+                "-rl",
+                "15",
+                "-severity",
+                "low,medium,high,critical",
+                "-jsonl",
+                "-o",
+                &nuclei_out,
+            ],
+            None,
+        )
+        .await;
+    if let Ok(raw) = tokio::fs::read_to_string(&nuclei_out).await {
+        let findings = parse_nuclei_jsonl(&raw);
+        ctx.log(stage, LogLevel::Info, format!("Parsed {} nuclei findings ✓", findings.len()));
+        let _ = ctx.tx.send(RunnerEvent::NucleiResults(findings));
+    }
+    mark_simple_step(ctx, stage, 0, r1.map(|(c, _, _)| c));
+
+    ctx.step(stage, 1, StepStatus::Running, None);
+    let r2 = ctx
+        .run_cmd(
+            stage,
+            "proxychains4",
+            &["nikto", "-h", &url, "-timeout", "5", "-maxtime", "120s", "-nointeractive", "-o", &nikto_out],
+            None,
+        )
+        .await;
+    mark_simple_step(ctx, stage, 1, r2.map(|(c, _, _)| c));
+
+    ctx.stage_status(stage, StepStatus::Done);
+}
+
+async fn run_manual_tests(ctx: &RunnerContext) {
+    let stage = StageId::ManualTests;
+    let url = ctx.base_url();
+
+    ctx.step(stage, 0, StepStatus::Running, None);
+    for path in ["/rest/admin/application-version", "/metrics", "/robots.txt"] {
+        let target_url = format!("{url}{path}");
+        let _ = ctx
+            .run_cmd(stage, "curl", &["--socks5-hostname", "127.0.0.1:9050", "-s", "--max-time", "15", &target_url], None)
+            .await;
+    }
+    ctx.step(stage, 0, StepStatus::Done, None);
+
+    ctx.step(stage, 1, StepStatus::Running, None);
+    let sqli_url = format!("{url}/rest/products/search?q=apple%27%20OR%201=1--");
+    match ctx
+        .run_cmd(stage, "curl", &["--socks5-hostname", "127.0.0.1:9050", "-i", "-s", "--max-time", "15", &sqli_url], None)
+        .await
+    {
+        Ok((0, out, _)) if out.contains("403 Forbidden") => {
+            ctx.log(stage, LogLevel::Error, "AWS WAF blocked SQLi probe with 403 Forbidden");
+            ctx.step(stage, 1, StepStatus::Done, Some("WAF 403".into()));
+        }
+        Ok((0, _, _)) => {
+            ctx.step(stage, 1, StepStatus::Done, Some("Responded".into()));
+        }
+        Ok((c, _, _)) => ctx.step(stage, 1, StepStatus::Warn, Some(format!("exit {c}"))),
+        Err(e) => {
+            ctx.log(stage, LogLevel::Error, e);
+            ctx.step(stage, 1, StepStatus::Failed, None);
+        }
+    }
+
+    ctx.step(stage, 2, StepStatus::Running, None);
+    let sqlmap_url = format!("{url}/rest/products/search?q=apple");
+    let r3 = ctx
+        .run_cmd(
+            stage,
+            "sqlmap",
+            &["--tor", "--tor-type=SOCKS5", "--check-tor", "-u", &sqlmap_url, "--batch", "--level=1", "--risk=1"],
+            None,
+        )
+        .await;
+    mark_simple_step(ctx, stage, 2, r3.map(|(c, _, _)| c));
+
+    ctx.step(stage, 3, StepStatus::Running, None);
+    let cors_url = format!("{url}/rest/user/whoami");
+    let r4 = ctx
+        .run_cmd(
+            stage,
+            "curl",
+            &["--socks5-hostname", "127.0.0.1:9050", "-sI", "--max-time", "15", "-H", "Origin: https://evil.example", &cors_url],
+            None,
+        )
+        .await;
+    mark_simple_step(ctx, stage, 3, r4.map(|(c, _, _)| c));
+
+    ctx.stage_status(stage, StepStatus::Done);
+}
+
+async fn run_cleanup(ctx: &mut RunnerContext) {
+    let stage = StageId::Cleanup;
+    ctx.step(stage, 0, StepStatus::Done, Some("Confirmed".into()));
+
+    ctx.step(stage, 1, StepStatus::Running, None);
+    if let Some(home) = dirs::home_dir() {
+        let hist = home.join(".bash_history");
+        let _ = tokio::fs::write(&hist, b"").await;
+    }
+    ctx.log(stage, LogLevel::Info, "Cleared ~/.bash_history ✓");
+    ctx.step(stage, 1, StepStatus::Done, None);
+
+    ctx.step(stage, 2, StepStatus::Running, None);
+    let _ = ctx.run_sudo(stage, &["journalctl", "--rotate"]).await;
+    match ctx.run_sudo(stage, &["journalctl", "--vacuum-time=1s"]).await {
+        Ok(0) => {
+            ctx.log(stage, LogLevel::Info, "Vacuumed systemd journal logs ✓");
+            ctx.step(stage, 2, StepStatus::Done, None);
+        }
+        Ok(c) => ctx.step(stage, 2, StepStatus::Warn, Some(format!("exit {c}"))),
+        Err(e) => {
+            ctx.log(stage, LogLevel::Error, e);
+            ctx.step(stage, 2, StepStatus::Failed, None);
+        }
+    }
+
+    ctx.step(stage, 3, StepStatus::Running, None);
+    match ctx.run_sudo(stage, &["tailscale", "up"]).await {
+        Ok(0) => {
+            let _ = ctx.tx.send(RunnerEvent::TailscaleUpdated(TailscaleState::Up));
+            ctx.log(stage, LogLevel::Info, "Tailscale restored ✓");
+            ctx.step(stage, 3, StepStatus::Done, Some("Tailscale UP".into()));
+        }
+        Ok(c) => ctx.step(stage, 3, StepStatus::Warn, Some(format!("exit {c}"))),
+        Err(e) => {
+            ctx.log(stage, LogLevel::Warn, e);
+            ctx.step(stage, 3, StepStatus::Warn, None);
+        }
+    }
+
+    ctx.stage_status(stage, StepStatus::Done);
+}
+
+fn mark_simple_step(ctx: &RunnerContext, stage: StageId, idx: usize, res: Result<i32, String>) {
+    match res {
+        Ok(0) => ctx.step(stage, idx, StepStatus::Done, None),
+        Ok(c) => {
+            ctx.log(stage, LogLevel::Warn, format!("Command exited with code {c}"));
+            ctx.step(stage, idx, StepStatus::Warn, Some(format!("exit {c}")));
+        }
+        Err(e) => {
+            ctx.log(stage, LogLevel::Error, e);
+            ctx.step(stage, idx, StepStatus::Failed, Some("not found".into()));
+        }
+    }
+}
+
+fn find_wordlist() -> Option<String> {
+    let mut candidates = Vec::new();
+    if let Some(home) = dirs::home_dir() {
+        candidates.push(home.join("wordlists/SecLists/Discovery/Web-Content/common.txt"));
+    }
+    candidates.push(PathBuf::from("/usr/share/seclists/Discovery/Web-Content/common.txt"));
+    candidates.push(PathBuf::from("/usr/share/wordlists/dirb/common.txt"));
+    candidates
+        .into_iter()
+        .find(|p| p.exists())
+        .map(|p| p.to_string_lossy().to_string())
+}
+
+fn find_main_js(html: &str) -> Option<String> {
+    for token in html.split('"') {
+        if token.starts_with("main") && token.ends_with(".js") {
+            return Some(token.to_string());
+        }
+    }
+    None
+}

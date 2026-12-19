@@ -1,0 +1,427 @@
+use chrono::Local;
+use serde::{Deserialize, Serialize};
+
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+pub fn normalize_target(raw: &str) -> (String, String) {
+    let trimmed = raw.trim();
+    let (scheme, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
+        ("https".to_string(), r)
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        ("http".to_string(), r)
+    } else {
+        ("http".to_string(), trimmed)
+    };
+    let host = rest.split('/').next().unwrap_or(rest).trim().to_string();
+    (scheme, host)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StageId {
+    PreFlight,
+    Recon,
+    EndpointDiscovery,
+    VulnScanning,
+    ManualTests,
+    ServerSideVerification,
+    Cleanup,
+}
+
+impl StageId {
+    pub const ALL: [StageId; 7] = [
+        StageId::PreFlight,
+        StageId::Recon,
+        StageId::EndpointDiscovery,
+        StageId::VulnScanning,
+        StageId::ManualTests,
+        StageId::ServerSideVerification,
+        StageId::Cleanup,
+    ];
+
+    pub fn index(self) -> usize {
+        match self {
+            StageId::PreFlight => 0,
+            StageId::Recon => 1,
+            StageId::EndpointDiscovery => 2,
+            StageId::VulnScanning => 3,
+            StageId::ManualTests => 4,
+            StageId::ServerSideVerification => 5,
+            StageId::Cleanup => 6,
+        }
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            StageId::PreFlight => "Pre-Flight",
+            StageId::Recon => "Recon",
+            StageId::EndpointDiscovery => "Endpoint Discovery",
+            StageId::VulnScanning => "Vuln Scanning",
+            StageId::ManualTests => "Manual Tests",
+            StageId::ServerSideVerification => "Server-Side Verification",
+            StageId::Cleanup => "Cleanup",
+        }
+    }
+
+    pub fn estimated_secs(self) -> u64 {
+        match self {
+            StageId::PreFlight => 15,
+            StageId::Recon => 60,
+            StageId::EndpointDiscovery => 180,
+            StageId::VulnScanning => 210,
+            StageId::ManualTests => 90,
+            StageId::ServerSideVerification => 0,
+            StageId::Cleanup => 10,
+        }
+    }
+
+    pub fn next(self) -> Option<StageId> {
+        let idx = self.index();
+        StageId::ALL.get(idx + 1).copied()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StepStatus {
+    Pending,
+    Running,
+    Done,
+    Warn,
+    Failed,
+    Skipped,
+}
+
+impl StepStatus {
+    pub fn glyph(self, spinner_frame: usize) -> &'static str {
+        const SPINNER: [&str; 4] = ["●", "◐", "◓", "◑"];
+        match self {
+            StepStatus::Pending => "●",
+            StepStatus::Running => SPINNER[spinner_frame % SPINNER.len()],
+            StepStatus::Done => "✓",
+            StepStatus::Warn => "⚠",
+            StepStatus::Failed => "✗",
+            StepStatus::Skipped => "-",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StepItem {
+    pub id: String,
+    pub label: String,
+    pub status: StepStatus,
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StageState {
+    pub id: StageId,
+    pub status: StepStatus,
+    pub steps: Vec<StepItem>,
+}
+
+impl StageState {
+    pub fn done_count(&self) -> usize {
+        self.steps
+            .iter()
+            .filter(|s| matches!(s.status, StepStatus::Done | StepStatus::Warn | StepStatus::Skipped))
+            .count()
+    }
+
+    pub fn total_count(&self) -> usize {
+        self.steps.len()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LogLevel {
+    Info,
+    Warn,
+    Error,
+    Debug,
+}
+
+impl LogLevel {
+    pub fn tag(self) -> &'static str {
+        match self {
+            LogLevel::Info => "INFO ",
+            LogLevel::Warn => "WARN ",
+            LogLevel::Error => "ERROR",
+            LogLevel::Debug => "DEBUG",
+        }
+    }
+}
+
+pub fn classify_log_line(line: &str) -> LogLevel {
+    let lower = line.to_ascii_lowercase();
+    if lower.contains("403 forbidden")
+        || lower.contains(" 403 ")
+        || lower.contains("blocked")
+        || lower.contains("error")
+        || lower.contains("fatal")
+        || lower.contains("failed")
+        || lower.contains("✗")
+    {
+        LogLevel::Error
+    } else if lower.contains("warn")
+        || lower.contains("not isolated")
+        || lower.contains("still up")
+        || lower.contains("0 hosts up")
+        || lower.contains("⚠")
+    {
+        LogLevel::Warn
+    } else if lower.contains("info")
+        || lower.contains("✓")
+        || lower.contains("200 ok")
+        || lower.contains("\"istor\":true")
+        || lower.contains("tor active")
+        || lower.contains("lan isolated")
+    {
+        LogLevel::Info
+    } else {
+        LogLevel::Debug
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LogEntry {
+    pub timestamp: String,
+    pub stage: StageId,
+    pub level: LogLevel,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FfufEndpoint {
+    pub status: u16,
+    pub length: u64,
+    pub path: String,
+    pub url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NucleiFinding {
+    pub template_id: String,
+    pub name: String,
+    pub severity: String,
+    pub matched_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VerificationItem {
+    pub label: String,
+    pub detail: String,
+    pub checked: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TailscaleState {
+    Unknown,
+    Up,
+    Down,
+}
+
+impl TailscaleState {
+    pub fn label(self) -> &'static str {
+        match self {
+            TailscaleState::Unknown => "UNKNOWN",
+            TailscaleState::Up => "UP",
+            TailscaleState::Down => "DOWN",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionState {
+    #[serde(default = "default_run_id")]
+    pub run_id: String,
+    #[serde(default = "default_started_at")]
+    pub started_at: String,
+    #[serde(default = "default_scheme")]
+    pub scheme: String,
+    pub target: String,
+    pub scan_dir: String,
+    pub current_stage: StageId,
+    pub tailscale: TailscaleState,
+    pub tor_exit_ip: Option<String>,
+    pub lan_isolated: Option<bool>,
+    pub spa_fallback_len: Option<u64>,
+    pub stages: Vec<StageState>,
+    pub ffuf_endpoints: Vec<FfufEndpoint>,
+    pub main_js_routes: Vec<String>,
+    pub nuclei_findings: Vec<NucleiFinding>,
+    pub verification_items: Vec<VerificationItem>,
+    pub elapsed_secs: u64,
+}
+
+fn default_run_id() -> String {
+    Local::now().format("%Y%m%d-%H%M%S").to_string()
+}
+
+fn default_started_at() -> String {
+    Local::now().format("%Y-%m-%d %H:%M:%S").to_string()
+}
+
+fn default_scheme() -> String {
+    "http".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HistoryRecord {
+    pub session: SessionState,
+    pub logs: Vec<LogEntry>,
+}
+
+impl SessionState {
+    pub fn new(raw_target: String, scan_dir: String) -> Self {
+        let (scheme, target) = normalize_target(&raw_target);
+        let stages = vec![
+            StageState {
+                id: StageId::PreFlight,
+                status: StepStatus::Pending,
+                steps: vec![
+                    step("tmux", "tmux session (aws-test)"),
+                    step("tailscale", "Turn Tailscale off prompt [y/N]"),
+                    step("lan_iso", "LAN isolation check (ping 192.168.1.113)"),
+                    step("tor_ip", "Tor exit IP check (check.torproject.org)"),
+                ],
+            },
+            StageState {
+                id: StageId::Recon,
+                status: StepStatus::Pending,
+                steps: vec![
+                    step("nmap", "nmap -sT -Pn -n -p 80,443 (proxychains4)"),
+                    step("whatweb", "whatweb fingerprint (proxychains4)"),
+                    step("httpx", "httpx tech-detect (socks5://127.0.0.1:9050)"),
+                ],
+            },
+            StageState {
+                id: StageId::EndpointDiscovery,
+                status: StepStatus::Pending,
+                steps: vec![
+                    step("spa_len", "Measure SPA fallback size"),
+                    step("ffuf", "ffuf content discovery (-x socks5 -fs)"),
+                    step("main_js", "Extract /api/ & /rest/ routes from main.js"),
+                ],
+            },
+            StageState {
+                id: StageId::VulnScanning,
+                status: StepStatus::Pending,
+                steps: vec![
+                    step("nuclei", "nuclei (-proxy socks5 -rl 15 -jsonl)"),
+                    step("nikto", "nikto (proxychains4 -timeout 5 -maxtime 120s)"),
+                ],
+            },
+            StageState {
+                id: StageId::ManualTests,
+                status: StepStatus::Pending,
+                steps: vec![
+                    step("endpoints", "Probe /rest/admin/application-version, /metrics, /robots.txt"),
+                    step("sqli_waf", "SQLi WAF 403 probe (/rest/products/search)"),
+                    step("sqlmap", "sqlmap --tor --tor-type=SOCKS5 --batch"),
+                    step("cors", "CORS Origin reflection check (/rest/user/whoami)"),
+                ],
+            },
+            StageState {
+                id: StageId::ServerSideVerification,
+                status: StepStatus::Pending,
+                steps: vec![
+                    step("verify", "Manual AWS EC2 & Console verification checklist"),
+                ],
+            },
+            StageState {
+                id: StageId::Cleanup,
+                status: StepStatus::Pending,
+                steps: vec![
+                    step("confirm_clean", "Confirm destructive history/journal cleanup"),
+                    step("history", "Clear ~/.bash_history & unset HISTFILE"),
+                    step("journal", "sudo journalctl --rotate & --vacuum-time=1s"),
+                    step("ts_up", "Restore Tailscale (sudo tailscale up)"),
+                ],
+            },
+        ];
+
+        let verification_items = vec![
+            VerificationItem {
+                label: "EC2 Nginx access.log shows xff=\"<TOR_EXIT_IP>\" (no home IP)".into(),
+                detail: "sudo tail -n 30 /var/log/nginx/access.log | grep -v ELB-HealthChecker".into(),
+                checked: false,
+            },
+            VerificationItem {
+                label: "AWS WAF Sampled Requests shows 403 blocks for SQLi / CommonRuleSet".into(),
+                detail: "AWS Console -> WAF & Shield -> sec-lab-waf -> Sampled requests".into(),
+                checked: false,
+            },
+            VerificationItem {
+                label: "Fail2Ban nginx-botsearch / sshd status inspected on EC2".into(),
+                detail: "sudo fail2ban-client status nginx-botsearch".into(),
+                checked: false,
+            },
+            VerificationItem {
+                label: "GuardDuty findings checked (if enabled on account)".into(),
+                detail: "AWS Console -> GuardDuty -> Findings (TorIPCaller)".into(),
+                checked: false,
+            },
+        ];
+
+        Self {
+            run_id: default_run_id(),
+            started_at: default_started_at(),
+            scheme,
+            target,
+            scan_dir,
+            current_stage: StageId::PreFlight,
+            tailscale: TailscaleState::Unknown,
+            tor_exit_ip: None,
+            lan_isolated: None,
+            spa_fallback_len: None,
+            stages,
+            ffuf_endpoints: Vec::new(),
+            main_js_routes: Vec::new(),
+            nuclei_findings: Vec::new(),
+            verification_items,
+            elapsed_secs: 0,
+        }
+    }
+
+    pub fn base_url(&self) -> String {
+        format!("{}://{}", self.scheme, self.target)
+    }
+
+    pub fn stage_mut(&mut self, id: StageId) -> &mut StageState {
+        &mut self.stages[id.index()]
+    }
+
+    pub fn stage(&self, id: StageId) -> &StageState {
+        &self.stages[id.index()]
+    }
+}
+
+fn step(id: &str, label: &str) -> StepItem {
+    StepItem {
+        id: id.to_string(),
+        label: label.to_string(),
+        status: StepStatus::Pending,
+        detail: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_target_urls() {
+        assert_eq!(
+            normalize_target("http://sec-lab-alb.ap-southeast-2.elb.amazonaws.com/"),
+            ("http".to_string(), "sec-lab-alb.ap-southeast-2.elb.amazonaws.com".to_string())
+        );
+        assert_eq!(
+            normalize_target("https://example.com:8443/foo"),
+            ("https".to_string(), "example.com:8443".to_string())
+        );
+        assert_eq!(
+            normalize_target("100.104.128.78"),
+            ("http".to_string(), "100.104.128.78".to_string())
+        );
+    }
+}
