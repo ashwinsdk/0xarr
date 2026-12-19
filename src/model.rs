@@ -28,14 +28,12 @@ pub enum StageId {
 }
 
 impl StageId {
-    pub const ALL: [StageId; 7] = [
+    pub const SIDEBAR: [StageId; 5] = [
         StageId::PreFlight,
         StageId::Recon,
         StageId::EndpointDiscovery,
         StageId::VulnScanning,
         StageId::ManualTests,
-        StageId::ServerSideVerification,
-        StageId::Cleanup,
     ];
 
     pub fn index(self) -> usize {
@@ -75,8 +73,15 @@ impl StageId {
     }
 
     pub fn next(self) -> Option<StageId> {
-        let idx = self.index();
-        StageId::ALL.get(idx + 1).copied()
+        match self {
+            StageId::PreFlight => Some(StageId::Recon),
+            StageId::Recon => Some(StageId::EndpointDiscovery),
+            StageId::EndpointDiscovery => Some(StageId::VulnScanning),
+            StageId::VulnScanning => Some(StageId::ManualTests),
+            StageId::ManualTests => None,
+            StageId::ServerSideVerification => None,
+            StageId::Cleanup => None,
+        }
     }
 }
 

@@ -421,7 +421,11 @@ async fn main() -> io::Result<()> {
                                         }
                                         session = rec.session;
                                         logs = rec.logs;
-                                        viewed_stage = session.current_stage;
+                                        viewed_stage = if StageId::SIDEBAR.contains(&session.current_stage) {
+                                            session.current_stage
+                                        } else {
+                                            StageId::ManualTests
+                                        };
                                         read_only_history = true;
                                         show_results = false;
                                         screen = ScreenMode::Dashboard;
@@ -702,9 +706,9 @@ async fn main() -> io::Result<()> {
                                 results_scroll = 0;
                                 show_results = !show_results;
                             }
-                            KeyCode::Char(c) if ('1'..='7').contains(&c) => {
+                            KeyCode::Char(c) if ('1'..='5').contains(&c) => {
                                 let idx = (c as usize) - ('1' as usize);
-                                viewed_stage = StageId::ALL[idx];
+                                viewed_stage = StageId::SIDEBAR[idx];
                                 show_results = false;
                                 auto_scroll = true;
                             }
@@ -894,9 +898,7 @@ fn apply_runner_event(
                     *active_task = Some(spawn_stage(session, next_st, tx.clone(), sudo_cached.clone()));
                 }
             } else if done_stage == StageId::ManualTests {
-                session.current_stage = StageId::ServerSideVerification;
                 if is_foreground {
-                    *viewed_stage = StageId::ServerSideVerification;
                     *results_scroll = 0;
                     *save_notice = None;
                     *show_results = true;

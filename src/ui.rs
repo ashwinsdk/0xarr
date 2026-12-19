@@ -323,7 +323,8 @@ fn render_compact_header(f: &mut Frame, area: Rect, ui: &UiState<'_>, hb: &mut U
 
     let mut stage_spans: Vec<Span> = Vec::new();
     let mut x_cursor = area.x + 1;
-    for (i, st) in ui.session.stages.iter().enumerate() {
+    for (i, st_id) in StageId::SIDEBAR.iter().enumerate() {
+        let st = ui.session.stage(*st_id);
         let g = st.status.glyph(ui.spinner_frame);
         let col = if st.id == ui.viewed_stage {
             Color::Cyan
@@ -358,12 +359,11 @@ fn render_compact_header(f: &mut Frame, area: Rect, ui: &UiState<'_>, hb: &mut U
 }
 
 fn render_sidebar_stages(f: &mut Frame, area: Rect, ui: &UiState<'_>, hb: &mut UiHitboxes) {
-    let items: Vec<ListItem> = ui
-        .session
-        .stages
+    let items: Vec<ListItem> = StageId::SIDEBAR
         .iter()
         .enumerate()
-        .map(|(idx, st)| {
+        .map(|(idx, st_id)| {
+            let st = ui.session.stage(*st_id);
             hb.sidebar_stages
                 .push((st.id, Rect::new(area.x + 1, area.y + 1 + idx as u16, area.width.saturating_sub(2), 1)));
 
@@ -525,7 +525,7 @@ fn render_main_pane(f: &mut Frame, area: Rect, ui: &UiState<'_>, hb: &mut UiHitb
             Line::from(vec![
                 Span::styled(format!("{} ", entry.timestamp), Style::default().fg(Color::DarkGray)),
                 Span::styled(format!("{} ", entry.level.tag()), Style::default().fg(tag_col)),
-                Span::styled(entry.message.clone(), Style::default().fg(msg_col)),
+                Span::styled(sanitize_for_tui(&entry.message), Style::default().fg(msg_col)),
             ])
         })
         .collect();
@@ -720,11 +720,11 @@ fn render_status_bar(f: &mut Frame, area: Rect, ui: &UiState<'_>, compact: bool)
     let eta = format_eta(remaining_eta_secs(ui.session));
 
     let action_hint = if ui.read_only_history {
-        "[b/Esc] Back to Live  [Tab] Results  [1-7] Stage  [q] Quit"
+        "[b/Esc] Back to Live  [Tab] Results  [1-5] Stage  [q] Quit"
     } else if ui.stage_running {
-        "[j/k/Wheel] Scroll  [Tab] Results  [h] History  [1-7] Stage  [q] Stop/Quit"
+        "[j/k/Wheel] Scroll  [Tab] Results  [h] History  [1-5] Stage  [q] Stop/Quit"
     } else {
-        "[Enter] Next/Cleanup  [Tab] Results  [h] History  [1-7] Stage  [q] Quit"
+        "[Tab] Results  [h] History  [1-5] Stage  [q] Cleanup/Quit"
     };
 
     let info_line = Line::from(vec![
@@ -924,10 +924,35 @@ fn render_history_overlay(
     f.render_widget(table, popup);
 }
 
+fn sanitize_for_tui(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                while let Some(&nc) = chars.peek() {
+                    chars.next();
+                    if nc.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            }
+        } else if c.is_control() {
+            if c == '\t' || c == '\n' {
+                out.push(' ');
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 fn remaining_eta_secs(session: &SessionState) -> u64 {
-    session
-        .stages
+    StageId::SIDEBAR
         .iter()
+        .map(|id| session.stage(*id))
         .filter(|st| !matches!(st.status, StepStatus::Done | StepStatus::Warn | StepStatus::Skipped))
         .map(|st| st.id.estimated_secs())
         .sum()
