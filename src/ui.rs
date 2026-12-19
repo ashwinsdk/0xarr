@@ -11,13 +11,25 @@ use crate::model::{
 
 pub const BG_NEAR_BLACK: Color = Color::Rgb(30, 30, 30);
 
-// '0' and 'ARR' are 4 rows tall; 'x' is smaller in the center
 const ASCII_LOGO: [&str; 4] = [
-    r"  ___          _   ___ ___  ",
-    r" / _ \        /_\ | _ \ _ \ ",
-    r"| | | |  ><  / _ \|   /   / ",
-    r" \___/      /_/ \_\_|_\_|_\ ",
+    r"  ___  __  ____ _ _ __ _ __ ",
+    r" / _ \ \ \/ / _` | '__| '__|",
+    r"| | | | >  < (_| | |  | |   ",
+    r" \___/ /_/\_\__,_|_|  |_|   ",
 ];
+
+const LOADING_WAVE: [&str; 8] = [
+    "[==>     ]",
+    "[ ==>    ]",
+    "[  ==>   ]",
+    "[   ==>  ]",
+    "[    ==> ]",
+    "[     ==>]",
+    "[    <== ]",
+    "[  <==   ]",
+];
+
+const RADAR_SPIN: [&str; 6] = ["(.)  ", "(..) ", "(...)", " (...)", "  (..)", "   (.)"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScreenMode {
@@ -46,6 +58,8 @@ pub struct UiState<'a> {
     pub auto_scroll: bool,
     pub spinner_frame: usize,
     pub target_input: &'a str,
+    pub scan_dir_input: &'a str,
+    pub input_focus: usize,
     pub sudo_input: &'a str,
     pub save_path_input: &'a str,
     pub results_scroll: usize,
@@ -62,7 +76,14 @@ pub fn render(f: &mut Frame, ui: &UiState<'_>) {
     f.render_widget(Block::default().style(Style::default().bg(BG_NEAR_BLACK)), area);
 
     if ui.screen == ScreenMode::TargetInput {
-        render_target_input(f, area, ui.target_input, ui.history_records.len());
+        render_target_input(
+            f,
+            area,
+            ui.target_input,
+            ui.scan_dir_input,
+            ui.input_focus,
+            ui.history_records.len(),
+        );
         if ui.modal == ModalKind::HistoryOverlay {
             render_history_overlay(f, area, ui.history_records, ui.history_cursor);
         }
@@ -133,9 +154,16 @@ fn tail_slice(s: &str, max_chars: usize) -> String {
     }
 }
 
-fn render_target_input(f: &mut Frame, area: Rect, input: &str, history_count: usize) {
-    let w_pct = if area.width < 70 { 94 } else { 68 };
-    let popup = centered_rect(w_pct, 14, area);
+fn render_target_input(
+    f: &mut Frame,
+    area: Rect,
+    target_input: &str,
+    scan_dir_input: &str,
+    input_focus: usize,
+    history_count: usize,
+) {
+    let w_pct = if area.width < 70 { 94 } else { 72 };
+    let popup = centered_rect(w_pct, 17, area);
     f.render_widget(Clear, popup);
 
     let block = Block::default()
@@ -145,10 +173,11 @@ fn render_target_input(f: &mut Frame, area: Rect, input: &str, history_count: us
         .style(Style::default().bg(BG_NEAR_BLACK).fg(Color::White));
 
     let max_input_w = popup.width.saturating_sub(8) as usize;
-    let visible_input = tail_slice(input, max_input_w.max(10));
+    let visible_target = tail_slice(target_input, max_input_w.max(10));
+    let visible_dir = tail_slice(scan_dir_input, max_input_w.max(10));
 
     let mut lines = Vec::new();
-    if area.height >= 18 {
+    if area.height >= 20 {
         for row in ASCII_LOGO {
             lines.push(Line::from(Span::styled(
                 row,
@@ -161,18 +190,38 @@ fn render_target_input(f: &mut Frame, area: Rect, input: &str, history_count: us
         Style::default().fg(Color::DarkGray),
     )));
     lines.push(Line::from(""));
+
+    let t_label_col = if input_focus == 0 { Color::Cyan } else { Color::Gray };
     lines.push(Line::from(Span::styled(
-        "Paste or type target URL / host (http://, https://, or bare host):",
-        Style::default().fg(Color::Gray),
+        "1. Target URL / Host (http://, https://, or bare host):",
+        Style::default().fg(t_label_col),
     )));
     lines.push(Line::from(vec![
-        Span::styled(" > ", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)),
-        Span::styled(visible_input, Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
-        Span::styled("_", Style::default().fg(Color::Cyan)),
+        Span::styled(
+            if input_focus == 0 { " > " } else { "   " },
+            Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(visible_target, Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
+        Span::styled(if input_focus == 0 { "_" } else { "" }, Style::default().fg(Color::Cyan)),
+    ]));
+    lines.push(Line::from(""));
+
+    let d_label_col = if input_focus == 1 { Color::Cyan } else { Color::Gray };
+    lines.push(Line::from(Span::styled(
+        "2. Scan Output Directory (unique per URL/run):",
+        Style::default().fg(d_label_col),
+    )));
+    lines.push(Line::from(vec![
+        Span::styled(
+            if input_focus == 1 { " > " } else { "   " },
+            Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(visible_dir, Style::default().fg(Color::White)),
+        Span::styled(if input_focus == 1 { "_" } else { "" }, Style::default().fg(Color::Cyan)),
     ]));
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
-        format!("[Enter] Start   [Ctrl+U] Clear   [h] History ({history_count})   [Esc] Quit"),
+        format!("[Enter] Next/Start   [Tab] Switch Field   [Ctrl+U] Clear   [h] History ({history_count})   [Esc] Quit"),
         Style::default().fg(Color::DarkGray),
     )));
 
@@ -319,11 +368,13 @@ fn render_main_pane(f: &mut Frame, area: Rect, ui: &UiState<'_>) {
         (stage.steps.len() as u16) + 2
     };
     let max_check_h = (area.height / 2).clamp(4, 12);
+    let anim_h = if ui.stage_running && !ui.read_only_history { 3 } else { 0 };
 
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(raw_check_h.min(max_check_h)),
+            Constraint::Length(anim_h),
             Constraint::Min(4),
         ])
         .split(area);
@@ -389,13 +440,41 @@ fn render_main_pane(f: &mut Frame, area: Rect, ui: &UiState<'_>) {
         f.render_widget(list, chunks[0]);
     }
 
+    if anim_h > 0 {
+        let wave = LOADING_WAVE[ui.spinner_frame % LOADING_WAVE.len()];
+        let radar = RADAR_SPIN[ui.spinner_frame % RADAR_SPIN.len()];
+        let active_step = ui
+            .session
+            .stage(ui.session.current_stage)
+            .steps
+            .iter()
+            .find(|s| s.status == StepStatus::Running)
+            .map(|s| s.label.as_str())
+            .unwrap_or("Processing");
+
+        let anim_line = Line::from(vec![
+            Span::styled(format!(" {wave} "), Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)),
+            Span::styled(format!("{radar} "), Style::default().fg(Color::Cyan)),
+            Span::styled("Loading... ", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
+            Span::styled(active_step, Style::default().fg(Color::White)),
+        ]);
+
+        let anim_box = Paragraph::new(anim_line).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::Green))
+                .style(Style::default().bg(BG_NEAR_BLACK)),
+        );
+        f.render_widget(anim_box, chunks[1]);
+    }
+
     let stage_logs: Vec<&LogEntry> = ui
         .logs
         .iter()
         .filter(|l| l.stage == ui.viewed_stage)
         .collect();
 
-    let inner_height = chunks[1].height.saturating_sub(2) as usize;
+    let inner_height = chunks[2].height.saturating_sub(2) as usize;
     let total = stage_logs.len();
     let max_offset = total.saturating_sub(inner_height);
     let offset = if ui.auto_scroll {
@@ -440,7 +519,7 @@ fn render_main_pane(f: &mut Frame, area: Rect, ui: &UiState<'_>) {
         )
         .wrap(Wrap { trim: false });
 
-    f.render_widget(log_para, chunks[1]);
+    f.render_widget(log_para, chunks[2]);
 }
 
 fn render_status_bar(f: &mut Frame, area: Rect, ui: &UiState<'_>, compact: bool) {

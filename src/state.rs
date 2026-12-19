@@ -17,13 +17,27 @@ pub fn history_dir_path() -> PathBuf {
     app_dir().join("history")
 }
 
-pub fn default_scan_dir() -> String {
-    dirs::home_dir()
+pub fn default_scan_dir_for(host: &str, run_id: &str) -> String {
+    let base = dirs::home_dir()
         .unwrap_or_else(|| PathBuf::from("."))
-        .join("scans")
-        .join("aws-lab")
-        .to_string_lossy()
-        .to_string()
+        .join("scans");
+    let clean_host: String = host
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let folder = if clean_host.is_empty() {
+        format!("run_{run_id}")
+    } else {
+        format!("{clean_host}_{run_id}")
+    };
+    base.join(folder).to_string_lossy().to_string()
 }
 
 pub fn load_session_from(path: &Path) -> Option<SessionState> {
@@ -101,6 +115,12 @@ pub fn load_history_records() -> Vec<HistoryRecord> {
 mod tests {
     use super::*;
     use crate::model::{StageId, StepStatus};
+
+    #[test]
+    fn generates_unique_scan_dir_per_host_and_run() {
+        let d = default_scan_dir_for("sec-lab.elb.amazonaws.com", "20261219-153000");
+        assert!(d.ends_with("scans/sec-lab.elb.amazonaws.com_20261219-153000"));
+    }
 
     #[test]
     fn round_trip_session_persistence() {
