@@ -1,9 +1,7 @@
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{
-    Block, Borders, Cell, Clear, List, ListItem, Paragraph, Row, Table, Wrap,
-};
+use ratatui::widgets::{Block, Borders, Cell, Clear, List, ListItem, Paragraph, Row, Table, Wrap};
 use ratatui::Frame;
 
 use crate::model::{
@@ -13,11 +11,12 @@ use crate::model::{
 
 pub const BG_NEAR_BLACK: Color = Color::Rgb(30, 30, 30);
 
+// '0' and 'ARR' are 4 rows tall; 'x' is smaller in the center
 const ASCII_LOGO: [&str; 4] = [
-    r"  ___  __  ____ _ _ __ _ __ ",
-    r" / _ \ \ \/ / _` | '__| '__|",
-    r"| | | | >  < (_| | |  | |   ",
-    r" \___/ /_/\_\__,_|_|  |_|   ",
+    r"  ___          _   ___ ___  ",
+    r" / _ \        /_\ | _ \ _ \ ",
+    r"| | | |  ><  / _ \|   /   / ",
+    r" \___/      /_/ \_\_|_\_|_\ ",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,6 +32,7 @@ pub enum ModalKind {
     SudoPrompt,
     CleanupConfirm,
     ResultsOverlay,
+    SavePathPrompt,
     HistoryOverlay,
 }
 
@@ -47,6 +47,9 @@ pub struct UiState<'a> {
     pub spinner_frame: usize,
     pub target_input: &'a str,
     pub sudo_input: &'a str,
+    pub save_path_input: &'a str,
+    pub results_scroll: usize,
+    pub save_notice: Option<&'a str>,
     pub verify_cursor: usize,
     pub stage_running: bool,
     pub read_only_history: bool,
@@ -73,7 +76,6 @@ pub fn render(f: &mut Frame, ui: &UiState<'_>) {
         .split(area);
 
     if area.width >= 95 {
-        // Wide layout: left sidebar (logo + stages) + right main pane
         let body = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([Constraint::Length(34), Constraint::Min(30)])
@@ -82,7 +84,6 @@ pub fn render(f: &mut Frame, ui: &UiState<'_>) {
         render_left_column(f, body[0], ui);
         render_main_pane(f, body[1], ui);
     } else {
-        // Narrow / Command+D split / phone terminal layout: vertical stack
         let top_h = if area.height >= 24 { 5 } else { 3 };
         let body = Layout::default()
             .direction(Direction::Vertical)
@@ -112,16 +113,29 @@ pub fn render(f: &mut Frame, ui: &UiState<'_>) {
             "Clear ~/.bash_history, vacuum systemd journal logs, and restore Tailscale? [y/N]",
             "This action is irreversible. Press 'y' to execute Cleanup, or 'n' / Esc to cancel.",
         ),
-        ModalKind::ResultsOverlay => render_results_overlay(f, area, ui.session),
+        ModalKind::ResultsOverlay => {
+            render_results_overlay(f, area, ui.session, ui.results_scroll, ui.save_notice)
+        }
+        ModalKind::SavePathPrompt => render_save_path_modal(f, area, ui.save_path_input),
         ModalKind::HistoryOverlay => {
             render_history_overlay(f, area, ui.history_records, ui.history_cursor)
         }
     }
 }
 
+fn tail_slice(s: &str, max_chars: usize) -> String {
+    let count = s.chars().count();
+    if count <= max_chars {
+        s.to_string()
+    } else {
+        let skip = count.saturating_sub(max_chars.saturating_sub(3));
+        format!("...{}", s.chars().skip(skip).collect::<String>())
+    }
+}
+
 fn render_target_input(f: &mut Frame, area: Rect, input: &str, history_count: usize) {
-    let w_pct = if area.width < 70 { 94 } else { 64 };
-    let popup = centered_rect(w_pct, 13, area);
+    let w_pct = if area.width < 70 { 94 } else { 68 };
+    let popup = centered_rect(w_pct, 14, area);
     f.render_widget(Clear, popup);
 
     let block = Block::default()
@@ -129,6 +143,9 @@ fn render_target_input(f: &mut Frame, area: Rect, input: &str, history_count: us
         .borders(Borders::ALL)
         .border_style(Style::default().fg(Color::Green))
         .style(Style::default().bg(BG_NEAR_BLACK).fg(Color::White));
+
+    let max_input_w = popup.width.saturating_sub(8) as usize;
+    let visible_input = tail_slice(input, max_input_w.max(10));
 
     let mut lines = Vec::new();
     if area.height >= 18 {
@@ -145,17 +162,17 @@ fn render_target_input(f: &mut Frame, area: Rect, input: &str, history_count: us
     )));
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
-        "Enter target ALB DNS or IP (http:// optional):",
+        "Paste or type target URL / host (http://, https://, or bare host):",
         Style::default().fg(Color::Gray),
     )));
     lines.push(Line::from(vec![
         Span::styled(" > ", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)),
-        Span::styled(input, Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
+        Span::styled(visible_input, Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
         Span::styled("_", Style::default().fg(Color::Cyan)),
     ]));
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
-        format!("[Enter] Start   [h] History ({history_count})   [Esc] Quit"),
+        format!("[Enter] Start   [Ctrl+U] Clear   [h] History ({history_count})   [Esc] Quit"),
         Style::default().fg(Color::DarkGray),
     )));
 
@@ -172,7 +189,6 @@ fn render_left_column(f: &mut Frame, area: Rect, ui: &UiState<'_>) {
         .constraints([Constraint::Length(logo_h), Constraint::Min(6)])
         .split(area);
 
-    // Top-left green ASCII logo + version
     let mut logo_lines = Vec::new();
     if show_big_logo {
         for row in ASCII_LOGO {
@@ -182,7 +198,7 @@ fn render_left_column(f: &mut Frame, area: Rect, ui: &UiState<'_>) {
             )));
         }
         logo_lines.push(Line::from(Span::styled(
-            format!("          v{APP_VERSION}"),
+            format!("           v{APP_VERSION}"),
             Style::default().fg(Color::DarkGray),
         )));
     } else {
@@ -298,11 +314,11 @@ fn render_sidebar_stages(f: &mut Frame, area: Rect, ui: &UiState<'_>) {
 fn render_main_pane(f: &mut Frame, area: Rect, ui: &UiState<'_>) {
     let stage = ui.session.stage(ui.viewed_stage);
     let raw_check_h = if ui.viewed_stage == StageId::ServerSideVerification {
-        (ui.session.verification_items.len() as u16) + 2
+        (ui.session.verification_items.len() as u16) * 2 + 2
     } else {
         (stage.steps.len() as u16) + 2
     };
-    let max_check_h = (area.height / 2).max(4).min(10);
+    let max_check_h = (area.height / 2).clamp(4, 12);
 
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -316,29 +332,28 @@ fn render_main_pane(f: &mut Frame, area: Rect, ui: &UiState<'_>) {
     let stage_eta = format_eta(stage.id.estimated_secs());
 
     if ui.viewed_stage == StageId::ServerSideVerification {
-        let rows: Vec<ListItem> = ui
-            .session
-            .verification_items
-            .iter()
-            .enumerate()
-            .map(|(i, item)| {
-                let mark = if item.checked { "[x]" } else { "[ ]" };
-                let mark_color = if item.checked { Color::Green } else { Color::Yellow };
-                let style = if i == ui.verify_cursor {
-                    Style::default().bg(Color::Rgb(45, 45, 48)).fg(Color::White)
-                } else {
-                    Style::default().fg(Color::Gray)
-                };
-                ListItem::new(Line::from(vec![
-                    Span::styled(format!(" {mark} "), Style::default().fg(mark_color)),
-                    Span::styled(item.label.clone(), style),
-                ]))
-            })
-            .collect();
+        let mut rows: Vec<ListItem> = Vec::new();
+        for (i, item) in ui.session.verification_items.iter().enumerate() {
+            let mark = if item.checked { "[x]" } else { "[ ]" };
+            let mark_color = if item.checked { Color::Green } else { Color::Yellow };
+            let style = if i == ui.verify_cursor {
+                Style::default().bg(Color::Rgb(45, 45, 48)).fg(Color::White)
+            } else {
+                Style::default().fg(Color::Gray)
+            };
+            rows.push(ListItem::new(Line::from(vec![
+                Span::styled(format!(" {mark} "), Style::default().fg(mark_color)),
+                Span::styled(item.label.clone(), style),
+            ])));
+            rows.push(ListItem::new(Line::from(Span::styled(
+                format!("     {}", item.detail),
+                Style::default().fg(Color::DarkGray),
+            ))));
+        }
 
         let list = List::new(rows).block(
             Block::default()
-                .title(format!(" Server-Side Verification ([Space] toggle, [Enter] done){ro_tag} "))
+                .title(format!(" Server-Side Verification ([Space] toggle, [Enter] -> Cleanup){ro_tag} "))
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(Color::Yellow))
                 .style(Style::default().bg(BG_NEAR_BLACK)),
@@ -450,13 +465,13 @@ fn render_status_bar(f: &mut Frame, area: Rect, ui: &UiState<'_>, compact: bool)
     } else if ui.stage_running {
         "[j/k] Scroll  [Tab] Results  [h] History  [1-7] Stage  [q] Quit"
     } else {
-        "[Enter/n] Next Stage  [Tab] Results  [h] History  [1-7] Stage  [q] Quit"
+        "[Enter] Next/Cleanup  [Tab] Results  [h] History  [1-7] Stage  [q] Quit"
     };
 
     let info_line = Line::from(vec![
         Span::styled(" Target: ", Style::default().fg(Color::DarkGray)),
         Span::styled(
-            ui.session.base_url(),
+            tail_slice(&ui.session.base_url(), 38),
             Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
         ),
         Span::styled(" | TS: ", Style::default().fg(Color::DarkGray)),
@@ -550,29 +565,94 @@ fn render_sudo_modal(f: &mut Frame, area: Rect, input: &str) {
     f.render_widget(para, popup);
 }
 
-fn render_results_overlay(f: &mut Frame, area: Rect, session: &SessionState) {
-    let w_pct = if area.width < 90 { 96 } else { 86 };
-    let popup = centered_rect(w_pct, area.height.saturating_sub(4).min(28), area);
+fn render_save_path_modal(f: &mut Frame, area: Rect, input: &str) {
+    let w_pct = if area.width < 80 { 94 } else { 70 };
+    let popup = centered_rect(w_pct, 9, area);
     f.render_widget(Clear, popup);
 
-    let block = Block::default()
-        .title(" Results Summary ([Tab] or [Esc] to close) ")
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::Cyan))
-        .style(Style::default().bg(BG_NEAR_BLACK));
-    let inner = block.inner(popup);
-    f.render_widget(block, popup);
+    let max_w = popup.width.saturating_sub(8) as usize;
+    let visible = tail_slice(input, max_w.max(10));
 
-    let halves = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
-        .split(inner);
+    let text = vec![
+        Line::from(Span::styled(
+            "Save clean Markdown report (result.md) to path:",
+            Style::default().fg(Color::Cyan),
+        )),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled(" > ", Style::default().fg(Color::Green)),
+            Span::styled(visible, Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
+            Span::styled("_", Style::default().fg(Color::Cyan)),
+        ]),
+        Line::from(""),
+        Line::from(Span::styled(
+            "[Enter] Save   [Ctrl+U] Clear   [Esc] Cancel",
+            Style::default().fg(Color::DarkGray),
+        )),
+    ];
 
-    let ffuf_rows: Vec<Row> = session
-        .ffuf_endpoints
-        .iter()
-        .take(12)
-        .map(|ep| {
+    let para = Paragraph::new(text).block(
+        Block::default()
+            .title(" Save Scan Report ")
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(Color::Green))
+            .style(Style::default().bg(BG_NEAR_BLACK)),
+    );
+    f.render_widget(para, popup);
+}
+
+fn render_results_overlay(
+    f: &mut Frame,
+    area: Rect,
+    session: &SessionState,
+    scroll: usize,
+    save_notice: Option<&str>,
+) {
+    let w_pct = if area.width < 95 { 96 } else { 88 };
+    let popup = centered_rect(w_pct, area.height.saturating_sub(4).min(30), area);
+    f.render_widget(Clear, popup);
+
+    let mut lines: Vec<Line> = Vec::new();
+    lines.push(Line::from(vec![
+        Span::styled(" TARGET: ", Style::default().fg(Color::DarkGray)),
+        Span::styled(session.base_url(), Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+        Span::styled(" | TOR EXIT: ", Style::default().fg(Color::DarkGray)),
+        Span::styled(
+            session.tor_exit_ip.as_deref().unwrap_or("none"),
+            Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(" | ELAPSED: {}m {:02}s", session.elapsed_secs / 60, session.elapsed_secs % 60),
+            Style::default().fg(Color::DarkGray),
+        ),
+    ]));
+    lines.push(Line::from(""));
+
+    lines.push(Line::from(Span::styled(
+        "1. RECON SUMMARY",
+        Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
+    )));
+    if session.recon_summary.is_empty() {
+        lines.push(Line::from(Span::styled("   (none)", Style::default().fg(Color::DarkGray))));
+    } else {
+        for r in &session.recon_summary {
+            lines.push(Line::from(Span::styled(format!("   - {r}"), Style::default().fg(Color::White))));
+        }
+    }
+    lines.push(Line::from(""));
+
+    lines.push(Line::from(Span::styled(
+        format!(
+            "2. ENDPOINTS DISCOVERED ({} via ffuf, {} routes in main.js)",
+            session.ffuf_endpoints.len(),
+            session.main_js_routes.len()
+        ),
+        Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
+    )));
+    if session.ffuf_endpoints.is_empty() {
+        lines.push(Line::from(Span::styled("   (no ffuf endpoints)", Style::default().fg(Color::DarkGray))));
+    } else {
+        for ep in session.ffuf_endpoints.iter().take(20) {
             let col = if ep.status == 403 {
                 Color::Red
             } else if ep.status == 200 {
@@ -580,61 +660,86 @@ fn render_results_overlay(f: &mut Frame, area: Rect, session: &SessionState) {
             } else {
                 Color::Yellow
             };
-            Row::new(vec![
-                Cell::from(ep.status.to_string()).style(Style::default().fg(col)),
-                Cell::from(ep.length.to_string()),
-                Cell::from(ep.path.clone()),
-            ])
-        })
-        .collect();
+            lines.push(Line::from(vec![
+                Span::styled(format!("   [{}] ", ep.status), Style::default().fg(col)),
+                Span::styled(format!("{:<8} ", ep.length), Style::default().fg(Color::DarkGray)),
+                Span::styled(ep.path.clone(), Style::default().fg(Color::White)),
+            ]));
+        }
+    }
+    lines.push(Line::from(""));
 
-    let ffuf_table = Table::new(
-        ffuf_rows,
-        [Constraint::Length(8), Constraint::Length(10), Constraint::Min(15)],
-    )
-    .header(Row::new(["Status", "Length", "Path"]).style(Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)))
-    .block(
-        Block::default()
-            .title(format!(
-                " ffuf Endpoints ({}) | main.js routes ({}) ",
-                session.ffuf_endpoints.len(),
-                session.main_js_routes.len()
-            ))
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(Color::Blue)),
-    );
-    f.render_widget(ffuf_table, halves[0]);
-
-    let nuclei_rows: Vec<Row> = session
-        .nuclei_findings
-        .iter()
-        .take(12)
-        .map(|nf| {
+    lines.push(Line::from(Span::styled(
+        format!("3. VULNERABILITY FINDINGS ({} via Nuclei)", session.nuclei_findings.len()),
+        Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
+    )));
+    if session.nuclei_findings.is_empty() {
+        lines.push(Line::from(Span::styled("   (no nuclei findings)", Style::default().fg(Color::DarkGray))));
+    } else {
+        for nf in &session.nuclei_findings {
             let col = match nf.severity.to_ascii_lowercase().as_str() {
                 "critical" | "high" => Color::Red,
                 "medium" => Color::Yellow,
                 _ => Color::Green,
             };
-            Row::new(vec![
-                Cell::from(nf.severity.clone()).style(Style::default().fg(col)),
-                Cell::from(nf.template_id.clone()),
-                Cell::from(nf.matched_at.clone()),
-            ])
-        })
-        .collect();
+            lines.push(Line::from(vec![
+                Span::styled(format!("   [{}] ", nf.severity.to_uppercase()), Style::default().fg(col)),
+                Span::styled(format!("{} -> ", nf.template_id), Style::default().fg(Color::White)),
+                Span::styled(nf.matched_at.clone(), Style::default().fg(Color::Cyan)),
+            ]));
+        }
+    }
+    lines.push(Line::from(""));
 
-    let nuclei_table = Table::new(
-        nuclei_rows,
-        [Constraint::Length(10), Constraint::Length(24), Constraint::Min(15)],
-    )
-    .header(Row::new(["Severity", "Template", "Matched At"]).style(Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)))
-    .block(
-        Block::default()
-            .title(format!(" Nuclei Findings ({}) ", session.nuclei_findings.len()))
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(Color::Blue)),
+    lines.push(Line::from(Span::styled(
+        "4. MANUAL PROBES & WAF CHECKS",
+        Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
+    )));
+    if session.manual_findings.is_empty() {
+        lines.push(Line::from(Span::styled("   (none)", Style::default().fg(Color::DarkGray))));
+    } else {
+        for mf in &session.manual_findings {
+            let col = if mf.contains("403") { Color::Red } else { Color::White };
+            lines.push(Line::from(Span::styled(format!("   - {mf}"), Style::default().fg(col))));
+        }
+    }
+
+    if let Some(notice) = save_notice {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            format!("   {notice}"),
+            Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
+        )));
+    }
+
+    let inner_h = popup.height.saturating_sub(4) as usize;
+    let max_scroll = lines.len().saturating_sub(inner_h);
+    let offset = scroll.min(max_scroll);
+    let visible: Vec<Line> = lines.into_iter().skip(offset).take(inner_h.max(1)).collect();
+
+    let block = Block::default()
+        .title(" Scan Results Summary ")
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Cyan))
+        .style(Style::default().bg(BG_NEAR_BLACK));
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(4), Constraint::Length(2)])
+        .split(block.inner(popup));
+
+    f.render_widget(block, popup);
+    f.render_widget(Paragraph::new(visible).wrap(Wrap { trim: false }), chunks[0]);
+    f.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            format!(
+                " Save result.md to {}/result.md? [y] Yes  [p] Custom path  [j/k] Scroll  [n/Esc] Close",
+                session.scan_dir
+            ),
+            Style::default().fg(Color::Yellow),
+        ))),
+        chunks[1],
     );
-    f.render_widget(nuclei_table, halves[1]);
 }
 
 fn render_history_overlay(

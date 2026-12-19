@@ -5,11 +5,14 @@ mod state;
 mod ui;
 
 use std::io;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use chrono::Local;
 use clap::Parser;
-use crossterm::event::{Event, EventStream, KeyCode, KeyModifiers};
+use crossterm::event::{
+    DisableBracketedPaste, EnableBracketedPaste, Event, EventStream, KeyCode, KeyModifiers,
+};
 use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
@@ -20,7 +23,8 @@ use ratatui::Terminal;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::model::{
-    normalize_target, HistoryRecord, LogEntry, LogLevel, SessionState, StageId, StepStatus,
+    build_result_markdown, normalize_target, HistoryRecord, LogEntry, LogLevel, SessionState,
+    StageId, StepStatus,
 };
 use crate::runner::{run_stage, RunnerContext, RunnerEvent};
 use crate::state::{
@@ -44,6 +48,7 @@ struct TerminalGuard;
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
+        let _ = execute!(io::stdout(), DisableBracketedPaste);
         let _ = disable_raw_mode();
         let _ = execute!(io::stdout(), LeaveAlternateScreen);
     }
@@ -91,7 +96,7 @@ async fn main() -> io::Result<()> {
 
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
+    execute!(stdout, EnterAlternateScreen, EnableBracketedPaste)?;
     let _guard = TerminalGuard;
 
     let backend = CrosstermBackend::new(stdout);
@@ -105,6 +110,9 @@ async fn main() -> io::Result<()> {
     let mut sudo_tx: Option<oneshot::Sender<Option<String>>> = None;
     let mut sudo_input = String::new();
     let mut sudo_cached: Option<String> = None;
+    let mut save_path_input = format!("{}/result.md", session.scan_dir);
+    let mut results_scroll: usize = 0;
+    let mut save_notice: Option<String> = None;
     let mut scroll_offset: usize = 0;
     let mut auto_scroll = true;
     let mut spinner_frame: usize = 0;
@@ -143,6 +151,9 @@ async fn main() -> io::Result<()> {
                 spinner_frame,
                 target_input: &target_input,
                 sudo_input: &sudo_input,
+                save_path_input: &save_path_input,
+                results_scroll,
+                save_notice: save_notice.as_deref(),
                 verify_cursor,
                 stage_running,
                 read_only_history,
@@ -164,233 +175,340 @@ async fn main() -> io::Result<()> {
             Some(ev) = rx.recv() => {
                 if read_only_history {
                     if let Some((ref mut live_sess, ref mut live_logs, _)) = live_backup {
-                        apply_runner_event(live_sess, live_logs, ev, &mut tailscale_tx, &mut sudo_tx, &mut sudo_input, &mut modal, &mut stage_running);
+                        apply_runner_event(
+                            live_sess,
+                            live_logs,
+                            ev,
+                            &mut tailscale_tx,
+                            &mut sudo_tx,
+                            &mut sudo_input,
+                            &mut modal,
+                            &mut stage_running,
+                            &mut viewed_stage,
+                            &mut auto_scroll,
+                            &mut results_scroll,
+                            &mut save_notice,
+                            &tx,
+                            &sudo_cached,
+                            false,
+                        );
                     }
                 } else {
-                    apply_runner_event(&mut session, &mut logs, ev, &mut tailscale_tx, &mut sudo_tx, &mut sudo_input, &mut modal, &mut stage_running);
+                    apply_runner_event(
+                        &mut session,
+                        &mut logs,
+                        ev,
+                        &mut tailscale_tx,
+                        &mut sudo_tx,
+                        &mut sudo_input,
+                        &mut modal,
+                        &mut stage_running,
+                        &mut viewed_stage,
+                        &mut auto_scroll,
+                        &mut results_scroll,
+                        &mut save_notice,
+                        &tx,
+                        &sudo_cached,
+                        true,
+                    );
                 }
             }
-            Some(Ok(Event::Key(key))) = events.next() => {
-                if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
-                    if !read_only_history {
-                        let _ = save_session(&session);
-                        let _ = save_history_record(&session, &logs);
+            Some(Ok(ev)) = events.next() => {
+                match ev {
+                    Event::Paste(pasted) => {
+                        let clean: String = pasted.chars().filter(|c| !c.is_control()).collect();
+                        if screen == ScreenMode::TargetInput && modal == ModalKind::None {
+                            target_input.push_str(clean.trim());
+                        } else if modal == ModalKind::SavePathPrompt {
+                            save_path_input.push_str(clean.trim());
+                        }
                     }
-                    break;
-                }
-
-                // History overlay handling works on both TargetInput and Dashboard
-                if modal == ModalKind::HistoryOverlay {
-                    match key.code {
-                        KeyCode::Esc | KeyCode::Char('h') => {
-                            modal = ModalKind::None;
-                        }
-                        KeyCode::Char('j') | KeyCode::Down => {
-                            if history_cursor + 1 < history_records.len() {
-                                history_cursor += 1;
+                    Event::Key(key) => {
+                        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+                            if !read_only_history {
+                                let _ = save_session(&session);
+                                let _ = save_history_record(&session, &logs);
                             }
+                            break;
                         }
-                        KeyCode::Char('k') | KeyCode::Up => {
-                            history_cursor = history_cursor.saturating_sub(1);
-                        }
-                        KeyCode::Enter => {
-                            if let Some(rec) = history_records.get(history_cursor).cloned() {
-                                if !read_only_history {
-                                    live_backup = Some((session.clone(), logs.clone(), viewed_stage));
+
+                        if modal == ModalKind::HistoryOverlay {
+                            match key.code {
+                                KeyCode::Esc | KeyCode::Char('h') => {
+                                    modal = ModalKind::None;
                                 }
-                                session = rec.session;
-                                logs = rec.logs;
-                                viewed_stage = session.current_stage;
-                                read_only_history = true;
-                                screen = ScreenMode::Dashboard;
-                                modal = ModalKind::None;
+                                KeyCode::Char('j') | KeyCode::Down => {
+                                    if history_cursor + 1 < history_records.len() {
+                                        history_cursor += 1;
+                                    }
+                                }
+                                KeyCode::Char('k') | KeyCode::Up => {
+                                    history_cursor = history_cursor.saturating_sub(1);
+                                }
+                                KeyCode::Enter => {
+                                    if let Some(rec) = history_records.get(history_cursor).cloned() {
+                                        if !read_only_history {
+                                            live_backup = Some((session.clone(), logs.clone(), viewed_stage));
+                                        }
+                                        session = rec.session;
+                                        logs = rec.logs;
+                                        viewed_stage = session.current_stage;
+                                        read_only_history = true;
+                                        screen = ScreenMode::Dashboard;
+                                        modal = ModalKind::None;
+                                        auto_scroll = true;
+                                    }
+                                }
+                                _ => {}
+                            }
+                            continue;
+                        }
+
+                        if screen == ScreenMode::TargetInput {
+                            match key.code {
+                                KeyCode::Enter => {
+                                    let trimmed = target_input.trim().to_string();
+                                    if !trimmed.is_empty() {
+                                        session = SessionState::new(trimmed, default_scan_dir());
+                                        save_path_input = format!("{}/result.md", session.scan_dir);
+                                        logs.clear();
+                                        screen = ScreenMode::Dashboard;
+                                        viewed_stage = StageId::PreFlight;
+                                        session.current_stage = StageId::PreFlight;
+                                        stage_running = true;
+                                        let _ = save_session(&session);
+                                        spawn_stage(&session, StageId::PreFlight, tx.clone(), sudo_cached.clone());
+                                    }
+                                }
+                                KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                                    target_input.clear();
+                                }
+                                KeyCode::Char('h') => {
+                                    history_records = load_history_records();
+                                    history_cursor = 0;
+                                    modal = ModalKind::HistoryOverlay;
+                                }
+                                KeyCode::Backspace => { target_input.pop(); }
+                                KeyCode::Esc => break,
+                                KeyCode::Char(c) => { target_input.push(c); }
+                                _ => {}
+                            }
+                            continue;
+                        }
+
+                        match modal {
+                            ModalKind::TailscalePrompt => {
+                                match key.code {
+                                    KeyCode::Char('y') | KeyCode::Char('Y') => {
+                                        if let Some(reply) = tailscale_tx.take() {
+                                            let _ = reply.send(true);
+                                        }
+                                        modal = ModalKind::None;
+                                    }
+                                    KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Enter | KeyCode::Esc => {
+                                        if let Some(reply) = tailscale_tx.take() {
+                                            let _ = reply.send(false);
+                                        }
+                                        modal = ModalKind::None;
+                                    }
+                                    _ => {}
+                                }
+                                continue;
+                            }
+                            ModalKind::SudoPrompt => {
+                                match key.code {
+                                    KeyCode::Enter => {
+                                        let pw = sudo_input.clone();
+                                        sudo_cached = Some(pw.clone());
+                                        sudo_input.clear();
+                                        if let Some(reply) = sudo_tx.take() {
+                                            let _ = reply.send(Some(pw));
+                                        }
+                                        modal = ModalKind::None;
+                                    }
+                                    KeyCode::Esc => {
+                                        sudo_input.clear();
+                                        if let Some(reply) = sudo_tx.take() {
+                                            let _ = reply.send(None);
+                                        }
+                                        modal = ModalKind::None;
+                                    }
+                                    KeyCode::Backspace => { sudo_input.pop(); }
+                                    KeyCode::Char(c) => { sudo_input.push(c); }
+                                    _ => {}
+                                }
+                                continue;
+                            }
+                            ModalKind::CleanupConfirm => {
+                                match key.code {
+                                    KeyCode::Char('y') | KeyCode::Char('Y') => {
+                                        modal = ModalKind::None;
+                                        stage_running = true;
+                                        spawn_stage(&session, StageId::Cleanup, tx.clone(), sudo_cached.clone());
+                                    }
+                                    KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                                        modal = ModalKind::None;
+                                        logs.push(LogEntry {
+                                            timestamp: Local::now().format("%H:%M:%S").to_string(),
+                                            stage: StageId::Cleanup,
+                                            level: LogLevel::Warn,
+                                            message: "Cleanup cancelled by user.".into(),
+                                        });
+                                    }
+                                    _ => {}
+                                }
+                                continue;
+                            }
+                            ModalKind::SavePathPrompt => {
+                                match key.code {
+                                    KeyCode::Enter => {
+                                        let path = PathBuf::from(save_path_input.trim());
+                                        if let Some(parent) = path.parent() {
+                                            let _ = std::fs::create_dir_all(parent);
+                                        }
+                                        let md = build_result_markdown(&session);
+                                        match std::fs::write(&path, md) {
+                                            Ok(()) => {
+                                                save_notice = Some(format!("Saved report to {}", path.display()));
+                                            }
+                                            Err(e) => {
+                                                save_notice = Some(format!("Save failed: {e}"));
+                                            }
+                                        }
+                                        modal = ModalKind::ResultsOverlay;
+                                    }
+                                    KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                                        save_path_input.clear();
+                                    }
+                                    KeyCode::Esc => {
+                                        modal = ModalKind::ResultsOverlay;
+                                    }
+                                    KeyCode::Backspace => { save_path_input.pop(); }
+                                    KeyCode::Char(c) => { save_path_input.push(c); }
+                                    _ => {}
+                                }
+                                continue;
+                            }
+                            ModalKind::ResultsOverlay => {
+                                match key.code {
+                                    KeyCode::Char('y') | KeyCode::Char('Y') => {
+                                        let path = PathBuf::from(&session.scan_dir).join("result.md");
+                                        if let Some(parent) = path.parent() {
+                                            let _ = std::fs::create_dir_all(parent);
+                                        }
+                                        let md = build_result_markdown(&session);
+                                        match std::fs::write(&path, md) {
+                                            Ok(()) => {
+                                                save_notice = Some(format!("Saved report to {}", path.display()));
+                                            }
+                                            Err(e) => {
+                                                save_notice = Some(format!("Save failed: {e}"));
+                                            }
+                                        }
+                                    }
+                                    KeyCode::Char('p') | KeyCode::Char('P') => {
+                                        save_path_input = format!("{}/result.md", session.scan_dir);
+                                        modal = ModalKind::SavePathPrompt;
+                                    }
+                                    KeyCode::Char('j') | KeyCode::Down => {
+                                        results_scroll = results_scroll.saturating_add(1);
+                                    }
+                                    KeyCode::Char('k') | KeyCode::Up => {
+                                        results_scroll = results_scroll.saturating_sub(1);
+                                    }
+                                    KeyCode::Tab | KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('r') => {
+                                        modal = ModalKind::None;
+                                    }
+                                    _ => {}
+                                }
+                                continue;
+                            }
+                            ModalKind::HistoryOverlay | ModalKind::None => {}
+                        }
+
+                        // Dashboard keybindings
+                        match key.code {
+                            KeyCode::Char('q') => {
+                                if !read_only_history {
+                                    let _ = save_session(&session);
+                                    let _ = save_history_record(&session, &logs);
+                                }
+                                break;
+                            }
+                            KeyCode::Char('b') | KeyCode::Esc if read_only_history => {
+                                if let Some((live_sess, live_logs, live_view)) = live_backup.take() {
+                                    session = live_sess;
+                                    logs = live_logs;
+                                    viewed_stage = live_view;
+                                    read_only_history = false;
+                                    if session.target.is_empty() {
+                                        screen = ScreenMode::TargetInput;
+                                    }
+                                }
+                            }
+                            KeyCode::Char('h') => {
+                                history_records = load_history_records();
+                                history_cursor = 0;
+                                modal = ModalKind::HistoryOverlay;
+                            }
+                            KeyCode::Tab | KeyCode::Char('r') => {
+                                results_scroll = 0;
+                                modal = ModalKind::ResultsOverlay;
+                            }
+                            KeyCode::Char(c) if ('1'..='7').contains(&c) => {
+                                let idx = (c as usize) - ('1' as usize);
+                                viewed_stage = StageId::ALL[idx];
                                 auto_scroll = true;
                             }
-                        }
-                        _ => {}
-                    }
-                    continue;
-                }
-
-                if screen == ScreenMode::TargetInput {
-                    match key.code {
-                        KeyCode::Enter => {
-                            let trimmed = target_input.trim().to_string();
-                            if !trimmed.is_empty() {
-                                session = SessionState::new(trimmed, default_scan_dir());
-                                logs.clear();
-                                screen = ScreenMode::Dashboard;
-                                viewed_stage = StageId::PreFlight;
-                                session.current_stage = StageId::PreFlight;
-                                stage_running = true;
-                                let _ = save_session(&session);
-                                spawn_stage(&session, StageId::PreFlight, tx.clone(), sudo_cached.clone());
-                            }
-                        }
-                        KeyCode::Char('h') => {
-                            history_records = load_history_records();
-                            history_cursor = 0;
-                            modal = ModalKind::HistoryOverlay;
-                        }
-                        KeyCode::Backspace => { target_input.pop(); }
-                        KeyCode::Esc => break,
-                        KeyCode::Char(c) => { target_input.push(c); }
-                        _ => {}
-                    }
-                    continue;
-                }
-
-                match modal {
-                    ModalKind::TailscalePrompt => {
-                        match key.code {
-                            KeyCode::Char('y') | KeyCode::Char('Y') => {
-                                if let Some(reply) = tailscale_tx.take() {
-                                    let _ = reply.send(true);
+                            KeyCode::Char('j') | KeyCode::Down => {
+                                if viewed_stage == StageId::ServerSideVerification {
+                                    if verify_cursor + 1 < session.verification_items.len() {
+                                        verify_cursor += 1;
+                                    }
+                                } else {
+                                    auto_scroll = false;
+                                    scroll_offset = scroll_offset.saturating_add(1);
                                 }
-                                modal = ModalKind::None;
                             }
-                            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Enter | KeyCode::Esc => {
-                                if let Some(reply) = tailscale_tx.take() {
-                                    let _ = reply.send(false);
+                            KeyCode::Char('k') | KeyCode::Up => {
+                                if viewed_stage == StageId::ServerSideVerification {
+                                    verify_cursor = verify_cursor.saturating_sub(1);
+                                } else {
+                                    auto_scroll = false;
+                                    let total = logs.iter().filter(|l| l.stage == viewed_stage).count();
+                                    scroll_offset = scroll_offset.min(total).saturating_sub(1);
                                 }
-                                modal = ModalKind::None;
+                            }
+                            KeyCode::Char('G') => {
+                                auto_scroll = true;
+                            }
+                            KeyCode::Char(' ') if viewed_stage == StageId::ServerSideVerification && !read_only_history => {
+                                if let Some(item) = session.verification_items.get_mut(verify_cursor) {
+                                    item.checked = !item.checked;
+                                    let _ = save_session(&session);
+                                }
+                            }
+                            KeyCode::Enter | KeyCode::Char('n') if !stage_running && !read_only_history => {
+                                if viewed_stage == StageId::ServerSideVerification && key.code == KeyCode::Enter {
+                                    session.stage_mut(StageId::ServerSideVerification).status = StepStatus::Done;
+                                    if let Some(step) = session.stage_mut(StageId::ServerSideVerification).steps.get_mut(0) {
+                                        step.status = StepStatus::Done;
+                                    }
+                                }
+                                if let Some(next_st) = session.current_stage.next() {
+                                    session.current_stage = next_st;
+                                    viewed_stage = next_st;
+                                    auto_scroll = true;
+                                    let _ = save_session(&session);
+                                    if next_st == StageId::Cleanup {
+                                        modal = ModalKind::CleanupConfirm;
+                                    } else if next_st != StageId::ServerSideVerification {
+                                        stage_running = true;
+                                        spawn_stage(&session, next_st, tx.clone(), sudo_cached.clone());
+                                    }
+                                }
                             }
                             _ => {}
-                        }
-                        continue;
-                    }
-                    ModalKind::SudoPrompt => {
-                        match key.code {
-                            KeyCode::Enter => {
-                                let pw = sudo_input.clone();
-                                sudo_cached = Some(pw.clone());
-                                sudo_input.clear();
-                                if let Some(reply) = sudo_tx.take() {
-                                    let _ = reply.send(Some(pw));
-                                }
-                                modal = ModalKind::None;
-                            }
-                            KeyCode::Esc => {
-                                sudo_input.clear();
-                                if let Some(reply) = sudo_tx.take() {
-                                    let _ = reply.send(None);
-                                }
-                                modal = ModalKind::None;
-                            }
-                            KeyCode::Backspace => { sudo_input.pop(); }
-                            KeyCode::Char(c) => { sudo_input.push(c); }
-                            _ => {}
-                        }
-                        continue;
-                    }
-                    ModalKind::CleanupConfirm => {
-                        match key.code {
-                            KeyCode::Char('y') | KeyCode::Char('Y') => {
-                                modal = ModalKind::None;
-                                stage_running = true;
-                                spawn_stage(&session, StageId::Cleanup, tx.clone(), sudo_cached.clone());
-                            }
-                            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
-                                modal = ModalKind::None;
-                                logs.push(LogEntry {
-                                    timestamp: Local::now().format("%H:%M:%S").to_string(),
-                                    stage: StageId::Cleanup,
-                                    level: LogLevel::Warn,
-                                    message: "Cleanup cancelled by user.".into(),
-                                });
-                            }
-                            _ => {}
-                        }
-                        continue;
-                    }
-                    ModalKind::ResultsOverlay => {
-                        if matches!(key.code, KeyCode::Tab | KeyCode::Esc | KeyCode::Char('r') | KeyCode::Enter) {
-                            modal = ModalKind::None;
-                        }
-                        continue;
-                    }
-                    ModalKind::HistoryOverlay | ModalKind::None => {}
-                }
-
-                // Dashboard keybindings
-                match key.code {
-                    KeyCode::Char('q') => {
-                        if !read_only_history {
-                            let _ = save_session(&session);
-                            let _ = save_history_record(&session, &logs);
-                        }
-                        break;
-                    }
-                    KeyCode::Char('b') | KeyCode::Esc if read_only_history => {
-                        if let Some((live_sess, live_logs, live_view)) = live_backup.take() {
-                            session = live_sess;
-                            logs = live_logs;
-                            viewed_stage = live_view;
-                            read_only_history = false;
-                            if session.target.is_empty() {
-                                screen = ScreenMode::TargetInput;
-                            }
-                        }
-                    }
-                    KeyCode::Char('h') => {
-                        history_records = load_history_records();
-                        history_cursor = 0;
-                        modal = ModalKind::HistoryOverlay;
-                    }
-                    KeyCode::Tab | KeyCode::Char('r') => {
-                        modal = ModalKind::ResultsOverlay;
-                    }
-                    KeyCode::Char(c) if ('1'..='7').contains(&c) => {
-                        let idx = (c as usize) - ('1' as usize);
-                        viewed_stage = StageId::ALL[idx];
-                        auto_scroll = true;
-                    }
-                    KeyCode::Char('j') | KeyCode::Down => {
-                        if viewed_stage == StageId::ServerSideVerification {
-                            if verify_cursor + 1 < session.verification_items.len() {
-                                verify_cursor += 1;
-                            }
-                        } else {
-                            auto_scroll = false;
-                            scroll_offset = scroll_offset.saturating_add(1);
-                        }
-                    }
-                    KeyCode::Char('k') | KeyCode::Up => {
-                        if viewed_stage == StageId::ServerSideVerification {
-                            verify_cursor = verify_cursor.saturating_sub(1);
-                        } else {
-                            auto_scroll = false;
-                            let total = logs.iter().filter(|l| l.stage == viewed_stage).count();
-                            scroll_offset = scroll_offset.min(total).saturating_sub(1);
-                        }
-                    }
-                    KeyCode::Char('G') => {
-                        auto_scroll = true;
-                    }
-                    KeyCode::Char(' ') if viewed_stage == StageId::ServerSideVerification && !read_only_history => {
-                        if let Some(item) = session.verification_items.get_mut(verify_cursor) {
-                            item.checked = !item.checked;
-                            let _ = save_session(&session);
-                        }
-                    }
-                    KeyCode::Enter | KeyCode::Char('n') if !stage_running && !read_only_history => {
-                        if viewed_stage == StageId::ServerSideVerification && key.code == KeyCode::Enter {
-                            session.stage_mut(StageId::ServerSideVerification).status = StepStatus::Done;
-                            if let Some(step) = session.stage_mut(StageId::ServerSideVerification).steps.get_mut(0) {
-                                step.status = StepStatus::Done;
-                            }
-                        }
-                        if let Some(next_st) = session.current_stage.next() {
-                            session.current_stage = next_st;
-                            viewed_stage = next_st;
-                            auto_scroll = true;
-                            let _ = save_session(&session);
-                            if next_st == StageId::Cleanup {
-                                modal = ModalKind::CleanupConfirm;
-                            } else if next_st != StageId::ServerSideVerification {
-                                stage_running = true;
-                                spawn_stage(&session, next_st, tx.clone(), sudo_cached.clone());
-                            }
                         }
                     }
                     _ => {}
@@ -412,6 +530,13 @@ fn apply_runner_event(
     sudo_input: &mut String,
     modal: &mut ModalKind,
     stage_running: &mut bool,
+    viewed_stage: &mut StageId,
+    auto_scroll: &mut bool,
+    results_scroll: &mut usize,
+    save_notice: &mut Option<String>,
+    tx: &mpsc::UnboundedSender<RunnerEvent>,
+    sudo_cached: &Option<String>,
+    is_foreground: bool,
 ) {
     match ev {
         RunnerEvent::Log(st, level, msg) => {
@@ -457,6 +582,10 @@ fn apply_runner_event(
             session.spa_fallback_len = Some(len);
             let _ = save_session(session);
         }
+        RunnerEvent::ReconSummary(summary) => {
+            session.recon_summary = summary;
+            let _ = save_session(session);
+        }
         RunnerEvent::FfufResults(eps) => {
             session.ffuf_endpoints = eps;
             let _ = save_session(session);
@@ -469,21 +598,55 @@ fn apply_runner_event(
             session.nuclei_findings = findings;
             let _ = save_session(session);
         }
+        RunnerEvent::ManualFindings(notes) => {
+            session.manual_findings = notes;
+            let _ = save_session(session);
+        }
         RunnerEvent::RequestTailscalePrompt(reply) => {
             *tailscale_tx = Some(reply);
-            *modal = ModalKind::TailscalePrompt;
+            if is_foreground {
+                *modal = ModalKind::TailscalePrompt;
+            }
         }
         RunnerEvent::RequestSudoPassword(reply) => {
             *sudo_tx = Some(reply);
             sudo_input.clear();
-            *modal = ModalKind::SudoPrompt;
+            if is_foreground {
+                *modal = ModalKind::SudoPrompt;
+            }
         }
         RunnerEvent::StageFinished(done_stage) => {
             *stage_running = false;
             let _ = save_session(session);
             let _ = save_history_record(session, logs);
-            if matches!(done_stage, StageId::EndpointDiscovery | StageId::VulnScanning) {
-                *modal = ModalKind::ResultsOverlay;
+
+            // Auto-advance from PreFlight -> Recon -> EndpointDiscovery -> VulnScanning -> ManualTests -> ServerSideVerification
+            if matches!(
+                done_stage,
+                StageId::PreFlight
+                    | StageId::Recon
+                    | StageId::EndpointDiscovery
+                    | StageId::VulnScanning
+            ) {
+                if let Some(next_st) = done_stage.next() {
+                    session.current_stage = next_st;
+                    if is_foreground {
+                        *viewed_stage = next_st;
+                        *auto_scroll = true;
+                    }
+                    *stage_running = true;
+                    let _ = save_session(session);
+                    spawn_stage(session, next_st, tx.clone(), sudo_cached.clone());
+                }
+            } else if done_stage == StageId::ManualTests {
+                session.current_stage = StageId::ServerSideVerification;
+                if is_foreground {
+                    *viewed_stage = StageId::ServerSideVerification;
+                    *results_scroll = 0;
+                    *save_notice = None;
+                    *modal = ModalKind::ResultsOverlay;
+                }
+                let _ = save_session(session);
             }
         }
     }
