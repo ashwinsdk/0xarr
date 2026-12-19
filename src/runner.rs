@@ -27,9 +27,11 @@ pub enum RunnerEvent {
     TorIpUpdated(String),
     LanIsolatedUpdated(bool),
     SpaFallbackUpdated(u64),
+    ReconSummary(Vec<String>),
     FfufResults(Vec<FfufEndpoint>),
     MainJsRoutes(Vec<String>),
     NucleiResults(Vec<NucleiFinding>),
+    ManualFindings(Vec<String>),
     RequestTailscalePrompt(oneshot::Sender<bool>),
     RequestSudoPassword(oneshot::Sender<Option<String>>),
     StageFinished(StageId),
@@ -331,6 +333,7 @@ async fn run_recon(ctx: &RunnerContext) {
     let httpx_out = format!("{}/httpx.txt", ctx.scan_dir);
     let url = ctx.base_url();
     let host_only = ctx.target.split(':').next().unwrap_or(&ctx.target);
+    let mut summary = Vec::new();
 
     ctx.step(stage, 0, StepStatus::Running, None);
     let r1 = ctx
@@ -346,6 +349,11 @@ async fn run_recon(ctx: &RunnerContext) {
             if out.contains("0 hosts up") || err.contains("No targets were specified") {
                 ctx.step(stage, 0, StepStatus::Failed, Some("0 hosts scanned".into()));
             } else {
+                for line in out.lines() {
+                    if line.contains("/tcp") && line.contains("open") {
+                        summary.push(format!("nmap: {}", line.trim()));
+                    }
+                }
                 ctx.step(stage, 0, StepStatus::Done, None);
             }
         }
@@ -353,13 +361,18 @@ async fn run_recon(ctx: &RunnerContext) {
     }
 
     ctx.step(stage, 1, StepStatus::Running, None);
-    let r2 = ctx.run_cmd(stage, "proxychains4", &["whatweb", &url], None).await;
+    let r2 = ctx
+        .run_cmd(stage, "proxychains4", &["whatweb", "--color=never", &url], None)
+        .await;
     match r2 {
         Ok((0, ref out, ref err)) => {
             if err.contains("ERROR Opening") || out.trim().is_empty() {
                 ctx.step(stage, 1, StepStatus::Failed, Some("whatweb error".into()));
             } else {
                 let _ = tokio::fs::write(&whatweb_out, out).await;
+                if let Some(first) = out.lines().next() {
+                    summary.push(format!("whatweb: {}", first.trim()));
+                }
                 ctx.step(stage, 1, StepStatus::Done, None);
             }
         }
@@ -374,6 +387,10 @@ async fn run_recon(ctx: &RunnerContext) {
             &[
                 "-http-proxy",
                 "socks5://127.0.0.1:9050",
+                "-nc",
+                "-silent",
+                "-timeout",
+                "15",
                 "-title",
                 "-tech-detect",
                 "-status-code",
@@ -384,8 +401,14 @@ async fn run_recon(ctx: &RunnerContext) {
             Some(&format!("{url}\n")),
         )
         .await;
+    if let Ok((0, ref out, _)) = r3 {
+        for line in out.lines().filter(|l| !l.trim().is_empty()) {
+            summary.push(format!("httpx: {}", line.trim()));
+        }
+    }
     mark_simple_step(ctx, stage, 2, r3.map(|(c, _, _)| c));
 
+    let _ = ctx.tx.send(RunnerEvent::ReconSummary(summary));
     ctx.stage_status(stage, StepStatus::Done);
 }
 
@@ -417,6 +440,9 @@ async fn run_endpoint_discovery(ctx: &RunnerContext) {
         let mut args = vec![
             "-x",
             "socks5://127.0.0.1:9050",
+            "-s",
+            "-timeout",
+            "15",
             "-u",
             &ffuf_target,
             "-w",
@@ -486,6 +512,10 @@ async fn run_vuln_scanning(ctx: &RunnerContext) {
             &[
                 "-proxy",
                 "socks5://127.0.0.1:9050",
+                "-nc",
+                "-silent",
+                "-timeout",
+                "15",
                 "-u",
                 &url,
                 "-rl",
@@ -523,13 +553,35 @@ async fn run_vuln_scanning(ctx: &RunnerContext) {
 async fn run_manual_tests(ctx: &RunnerContext) {
     let stage = StageId::ManualTests;
     let url = ctx.base_url();
+    let mut manual_notes = Vec::new();
 
     ctx.step(stage, 0, StepStatus::Running, None);
     for path in ["/rest/admin/application-version", "/metrics", "/robots.txt"] {
         let target_url = format!("{url}{path}");
-        let _ = ctx
-            .run_cmd(stage, "curl", &["--socks5-hostname", "127.0.0.1:9050", "-s", "--max-time", "15", &target_url], None)
-            .await;
+        if let Ok((0, out, _)) = ctx
+            .run_cmd(
+                stage,
+                "curl",
+                &[
+                    "--socks5-hostname",
+                    "127.0.0.1:9050",
+                    "-s",
+                    "--max-time",
+                    "15",
+                    "-w",
+                    "\nHTTP_CODE:%{http_code}",
+                    &target_url,
+                ],
+                None,
+            )
+            .await
+        {
+            let code = out
+                .lines()
+                .find(|l| l.starts_with("HTTP_CODE:"))
+                .unwrap_or("HTTP_CODE:?");
+            manual_notes.push(format!("{path} -> {code}"));
+        }
     }
     ctx.step(stage, 0, StepStatus::Done, None);
 
@@ -541,9 +593,12 @@ async fn run_manual_tests(ctx: &RunnerContext) {
     {
         Ok((0, out, _)) if out.contains("403 Forbidden") => {
             ctx.log(stage, LogLevel::Error, "AWS WAF blocked SQLi probe with 403 Forbidden");
+            manual_notes.push("SQLi WAF probe -> 403 Forbidden (blocked by WAF)".into());
             ctx.step(stage, 1, StepStatus::Done, Some("WAF 403".into()));
         }
-        Ok((0, _, _)) => {
+        Ok((0, out, _)) => {
+            let status_line = out.lines().next().unwrap_or("responded");
+            manual_notes.push(format!("SQLi probe -> {status_line}"));
             ctx.step(stage, 1, StepStatus::Done, Some("Responded".into()));
         }
         Ok((c, _, _)) => ctx.step(stage, 1, StepStatus::Warn, Some(format!("exit {c}"))),
@@ -563,6 +618,13 @@ async fn run_manual_tests(ctx: &RunnerContext) {
             None,
         )
         .await;
+    if let Ok((0, ref out, _)) = r3 {
+        if out.to_ascii_lowercase().contains("injectable") {
+            manual_notes.push("sqlmap: parameter reported as injectable".into());
+        } else {
+            manual_notes.push("sqlmap: no injectable parameter confirmed (or WAF blocked)".into());
+        }
+    }
     mark_simple_step(ctx, stage, 2, r3.map(|(c, _, _)| c));
 
     ctx.step(stage, 3, StepStatus::Running, None);
@@ -575,8 +637,14 @@ async fn run_manual_tests(ctx: &RunnerContext) {
             None,
         )
         .await;
+    if let Ok((0, ref out, _)) = r4 {
+        if let Some(acao) = out.lines().find(|l| l.to_ascii_lowercase().contains("access-control-allow-origin")) {
+            manual_notes.push(format!("CORS: {}", acao.trim()));
+        }
+    }
     mark_simple_step(ctx, stage, 3, r4.map(|(c, _, _)| c));
 
+    let _ = ctx.tx.send(RunnerEvent::ManualFindings(manual_notes));
     ctx.stage_status(stage, StepStatus::Done);
 }
 

@@ -246,9 +246,13 @@ pub struct SessionState {
     pub lan_isolated: Option<bool>,
     pub spa_fallback_len: Option<u64>,
     pub stages: Vec<StageState>,
+    #[serde(default)]
+    pub recon_summary: Vec<String>,
     pub ffuf_endpoints: Vec<FfufEndpoint>,
     pub main_js_routes: Vec<String>,
     pub nuclei_findings: Vec<NucleiFinding>,
+    #[serde(default)]
+    pub manual_findings: Vec<String>,
     pub verification_items: Vec<VerificationItem>,
     pub elapsed_secs: u64,
 }
@@ -375,9 +379,11 @@ impl SessionState {
             lan_isolated: None,
             spa_fallback_len: None,
             stages,
+            recon_summary: Vec::new(),
             ffuf_endpoints: Vec::new(),
             main_js_routes: Vec::new(),
             nuclei_findings: Vec::new(),
+            manual_findings: Vec::new(),
             verification_items,
             elapsed_secs: 0,
         }
@@ -394,6 +400,85 @@ impl SessionState {
     pub fn stage(&self, id: StageId) -> &StageState {
         &self.stages[id.index()]
     }
+}
+
+pub fn build_result_markdown(s: &SessionState) -> String {
+    let mut md = String::new();
+    md.push_str("# Security Scan Report\n\n");
+    md.push_str(&format!("- **Target**: `{}`\n", s.base_url()));
+    md.push_str(&format!("- **Run ID**: `{}`\n", s.run_id));
+    md.push_str(&format!("- **Started**: `{}`\n", s.started_at));
+    md.push_str(&format!("- **Elapsed**: `{}m {:02}s`\n", s.elapsed_secs / 60, s.elapsed_secs % 60));
+    md.push_str(&format!(
+        "- **Tor Exit IP**: `{}`\n",
+        s.tor_exit_ip.as_deref().unwrap_or("none")
+    ));
+    md.push_str(&format!(
+        "- **LAN Isolated**: `{}`\n",
+        match s.lan_isolated {
+            Some(true) => "yes",
+            Some(false) => "no",
+            None => "unknown",
+        }
+    ));
+    md.push_str(&format!("- **Tailscale**: `{}`\n\n", s.tailscale.label()));
+
+    md.push_str("## Recon Summary\n\n");
+    if s.recon_summary.is_empty() {
+        md.push_str("No recon summary recorded.\n\n");
+    } else {
+        for item in &s.recon_summary {
+            md.push_str(&format!("- {item}\n"));
+        }
+        md.push('\n');
+    }
+
+    md.push_str("## Discovered Endpoints (ffuf)\n\n");
+    if s.ffuf_endpoints.is_empty() {
+        md.push_str("No endpoints discovered.\n\n");
+    } else {
+        md.push_str("| Status | Length | Path |\n| :--- | :--- | :--- |\n");
+        for ep in &s.ffuf_endpoints {
+            md.push_str(&format!("| {} | {} | `{}` |\n", ep.status, ep.length, ep.path));
+        }
+        md.push('\n');
+    }
+
+    md.push_str("## Extracted Frontend Routes (main.js)\n\n");
+    if s.main_js_routes.is_empty() {
+        md.push_str("No routes extracted.\n\n");
+    } else {
+        for r in &s.main_js_routes {
+            md.push_str(&format!("- `{r}`\n"));
+        }
+        md.push('\n');
+    }
+
+    md.push_str("## Vulnerability Findings (Nuclei)\n\n");
+    if s.nuclei_findings.is_empty() {
+        md.push_str("No Nuclei findings recorded.\n\n");
+    } else {
+        md.push_str("| Severity | Template | Matched At |\n| :--- | :--- | :--- |\n");
+        for nf in &s.nuclei_findings {
+            md.push_str(&format!(
+                "| {} | `{}` | `{}` |\n",
+                nf.severity, nf.template_id, nf.matched_at
+            ));
+        }
+        md.push('\n');
+    }
+
+    md.push_str("## Manual Probe Results\n\n");
+    if s.manual_findings.is_empty() {
+        md.push_str("No manual probe notes recorded.\n\n");
+    } else {
+        for mf in &s.manual_findings {
+            md.push_str(&format!("- {mf}\n"));
+        }
+        md.push('\n');
+    }
+
+    md
 }
 
 fn step(id: &str, label: &str) -> StepItem {
@@ -423,5 +508,21 @@ mod tests {
             normalize_target("100.104.128.78"),
             ("http".to_string(), "100.104.128.78".to_string())
         );
+    }
+
+    #[test]
+    fn builds_clean_ascii_result_markdown() {
+        let mut s = SessionState::new("http://example.com".into(), "/tmp/scans".into());
+        s.tor_exit_ip = Some("23.129.64.160".into());
+        s.ffuf_endpoints.push(FfufEndpoint {
+            status: 200,
+            length: 123,
+            path: "metrics".into(),
+            url: "http://example.com/metrics".into(),
+        });
+        let md = build_result_markdown(&s);
+        assert!(md.contains("# Security Scan Report"));
+        assert!(md.contains("| 200 | 123 | `metrics` |"));
+        assert!(md.is_ascii());
     }
 }
