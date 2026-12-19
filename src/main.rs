@@ -31,9 +31,12 @@ use crate::model::{
 };
 use crate::runner::{run_stage, RunnerContext, RunnerEvent};
 use crate::state::{
-    default_scan_dir_for, load_history_records, load_session, save_history_record, save_session,
+    clear_all_history, default_scan_dir_for, delete_history_record, load_history_records,
+    load_session, save_history_record, save_session,
 };
-use crate::ui::{contains, render, ModalKind, ScreenMode, UiHitboxes, UiState};
+use crate::ui::{
+    contains, render, results_available, ModalKind, ScreenMode, UiHitboxes, UiState,
+};
 
 const SETUP_SCRIPT: &str = include_str!("../scripts/setup.sh");
 
@@ -63,6 +66,82 @@ impl Drop for TerminalGuard {
     }
 }
 
+#[derive(Debug, Clone)]
+struct InputField {
+    value: String,
+    cursor: usize,
+}
+
+impl InputField {
+    fn new(value: String) -> Self {
+        let cursor = value.len();
+        Self { value, cursor }
+    }
+
+    fn set(&mut self, value: String) {
+        self.cursor = value.len();
+        self.value = value;
+    }
+
+    fn move_start(&mut self) {
+        self.cursor = 0;
+    }
+
+    fn move_end(&mut self) {
+        self.cursor = self.value.len();
+    }
+
+    fn move_left(&mut self) {
+        if self.cursor > 0 {
+            if let Some((idx, _)) = self.value[..self.cursor].char_indices().next_back() {
+                self.cursor = idx;
+            }
+        }
+    }
+
+    fn move_right(&mut self) {
+        if self.cursor < self.value.len() {
+            if let Some(ch) = self.value[self.cursor..].chars().next() {
+                self.cursor += ch.len_utf8();
+            }
+        }
+    }
+
+    fn insert_char(&mut self, c: char) {
+        self.value.insert(self.cursor, c);
+        self.cursor += c.len_utf8();
+    }
+
+    fn insert_str(&mut self, s: &str) {
+        self.value.insert_str(self.cursor, s);
+        self.cursor += s.len();
+    }
+
+    fn backspace(&mut self) {
+        if self.cursor > 0 {
+            if let Some((idx, _)) = self.value[..self.cursor].char_indices().next_back() {
+                self.value.remove(idx);
+                self.cursor = idx;
+            }
+        }
+    }
+
+    fn delete(&mut self) {
+        if self.cursor < self.value.len() {
+            self.value.remove(self.cursor);
+        }
+    }
+
+    fn kill_to_end(&mut self) {
+        self.value.truncate(self.cursor);
+    }
+
+    fn clear(&mut self) {
+        self.value.clear();
+        self.cursor = 0;
+    }
+}
+
 #[tokio::main]
 async fn main() -> io::Result<()> {
     let cli = Cli::parse();
@@ -74,7 +153,7 @@ async fn main() -> io::Result<()> {
 
     let run_stamp = Local::now().format("%Y%m%d-%H%M%S").to_string();
 
-    let (mut session, mut screen, mut target_input, mut scan_dir_input) = if cli.resume {
+    let (mut session, mut screen, target_input, scan_dir_input) = if cli.resume {
         if let Some(mut loaded) = load_session() {
             let (scheme, host) = normalize_target(&loaded.target);
             loaded.scheme = scheme;
@@ -133,6 +212,9 @@ async fn main() -> io::Result<()> {
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
+    let mut target_field = InputField::new(target_input);
+    let mut scan_dir_field = InputField::new(scan_dir_input);
+
     let (tx, mut rx) = mpsc::unbounded_channel::<RunnerEvent>();
     let mut logs: Vec<LogEntry> = Vec::new();
     let mut viewed_stage = session.current_stage;
@@ -152,6 +234,7 @@ async fn main() -> io::Result<()> {
     let mut spinner_frame: usize = 0;
     let mut verify_cursor: usize = 0;
     let mut stage_running = false;
+    let mut show_debug_logs = false;
     let mut active_task: Option<JoinHandle<()>> = None;
     let mut quit_after_cleanup = false;
     let mut hitboxes = UiHitboxes::default();
@@ -187,8 +270,10 @@ async fn main() -> io::Result<()> {
                 scroll_offset,
                 auto_scroll,
                 spinner_frame,
-                target_input: &target_input,
-                scan_dir_input: &scan_dir_input,
+                target_input: &target_field.value,
+                target_cursor: target_field.cursor,
+                scan_dir_input: &scan_dir_field.value,
+                scan_dir_cursor: scan_dir_field.cursor,
                 input_focus,
                 sudo_input: &sudo_input,
                 save_path_input: &save_path_input,
@@ -196,6 +281,7 @@ async fn main() -> io::Result<()> {
                 save_notice: save_notice.as_deref(),
                 verify_cursor,
                 stage_running,
+                show_debug_logs,
                 read_only_history,
                 history_records: &history_records,
                 history_cursor,
@@ -269,14 +355,14 @@ async fn main() -> io::Result<()> {
                         let clean: String = pasted.chars().filter(|c| !c.is_control()).collect();
                         if screen == ScreenMode::TargetInput && modal == ModalKind::None {
                             if input_focus == 0 {
-                                target_input.push_str(clean.trim());
+                                target_field.insert_str(clean.trim());
                                 if !custom_dir_edited {
-                                    let (_, host) = normalize_target(&target_input);
-                                    scan_dir_input = default_scan_dir_for(&host, &run_stamp);
+                                    let (_, host) = normalize_target(&target_field.value);
+                                    scan_dir_field.set(default_scan_dir_for(&host, &run_stamp));
                                 }
                             } else {
                                 custom_dir_edited = true;
-                                scan_dir_input.push_str(clean.trim());
+                                scan_dir_field.insert_str(clean.trim());
                             }
                         } else if modal == ModalKind::SavePathPrompt {
                             save_path_input.push_str(clean.trim());
@@ -344,8 +430,8 @@ async fn main() -> io::Result<()> {
                                     } else if contains(hitboxes.btn_quit, col, row) {
                                         break;
                                     } else if contains(hitboxes.btn_start, col, row) {
-                                        let trimmed = target_input.trim().to_string();
-                                        let dir_trimmed = scan_dir_input.trim().to_string();
+                                        let trimmed = target_field.value.trim().to_string();
+                                        let dir_trimmed = scan_dir_field.value.trim().to_string();
                                         if !trimmed.is_empty() && !dir_trimmed.is_empty() {
                                             session = SessionState::new(trimmed, dir_trimmed);
                                             save_path_input = format!("{}/result.md", session.scan_dir);
@@ -398,6 +484,44 @@ async fn main() -> io::Result<()> {
                             continue;
                         }
 
+                        if modal == ModalKind::HistoryDeleteConfirm {
+                            match key.code {
+                                KeyCode::Char('y') | KeyCode::Char('Y') => {
+                                    if let Some(rec) = history_records.get(history_cursor) {
+                                        if let Some(ref path) = rec.file_path {
+                                            let _ = delete_history_record(path);
+                                        }
+                                    }
+                                    history_records = load_history_records();
+                                    if history_cursor >= history_records.len() {
+                                        history_cursor = history_records.len().saturating_sub(1);
+                                    }
+                                    modal = ModalKind::HistoryOverlay;
+                                }
+                                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                                    modal = ModalKind::HistoryOverlay;
+                                }
+                                _ => {}
+                            }
+                            continue;
+                        }
+
+                        if modal == ModalKind::HistoryClearConfirm {
+                            match key.code {
+                                KeyCode::Char('y') | KeyCode::Char('Y') => {
+                                    let _ = clear_all_history();
+                                    history_records = load_history_records();
+                                    history_cursor = 0;
+                                    modal = ModalKind::HistoryOverlay;
+                                }
+                                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                                    modal = ModalKind::HistoryOverlay;
+                                }
+                                _ => {}
+                            }
+                            continue;
+                        }
+
                         if modal == ModalKind::HistoryOverlay {
                             match key.code {
                                 KeyCode::Esc => {
@@ -413,6 +537,12 @@ async fn main() -> io::Result<()> {
                                 }
                                 KeyCode::Char('k') | KeyCode::Up => {
                                     history_cursor = history_cursor.saturating_sub(1);
+                                }
+                                KeyCode::Char('d') | KeyCode::Delete if !history_records.is_empty() => {
+                                    modal = ModalKind::HistoryDeleteConfirm;
+                                }
+                                KeyCode::Char('D') if !history_records.is_empty() => {
+                                    modal = ModalKind::HistoryClearConfirm;
                                 }
                                 KeyCode::Enter => {
                                     if let Some(rec) = history_records.get(history_cursor).cloned() {
@@ -439,18 +569,26 @@ async fn main() -> io::Result<()> {
                         }
 
                         if screen == ScreenMode::TargetInput {
+                            let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+                            let alt = key.modifiers.contains(KeyModifiers::ALT);
+                            let sync_scan_dir = |target_val: &str, custom_edited: bool, dir_field: &mut InputField| {
+                                if !custom_edited {
+                                    let (_, host) = normalize_target(target_val);
+                                    dir_field.set(default_scan_dir_for(&host, &run_stamp));
+                                }
+                            };
                             match key.code {
                                 KeyCode::Tab | KeyCode::Down | KeyCode::Up => {
                                     input_focus = if input_focus == 0 { 1 } else { 0 };
                                 }
                                 KeyCode::Enter => {
                                     if input_focus == 0 {
-                                        if !target_input.trim().is_empty() {
+                                        if !target_field.value.trim().is_empty() {
                                             input_focus = 1;
                                         }
                                     } else {
-                                        let trimmed = target_input.trim().to_string();
-                                        let dir_trimmed = scan_dir_input.trim().to_string();
+                                        let trimmed = target_field.value.trim().to_string();
+                                        let dir_trimmed = scan_dir_field.value.trim().to_string();
                                         if !trimmed.is_empty() && !dir_trimmed.is_empty() {
                                             session = SessionState::new(trimmed, dir_trimmed);
                                             save_path_input = format!("{}/result.md", session.scan_dir);
@@ -464,46 +602,98 @@ async fn main() -> io::Result<()> {
                                         }
                                     }
                                 }
-                                KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                                KeyCode::Char('a') if ctrl => {
                                     if input_focus == 0 {
-                                        target_input.clear();
-                                        if !custom_dir_edited {
-                                            scan_dir_input = default_scan_dir_for("", &run_stamp);
-                                        }
+                                        target_field.move_start();
                                     } else {
-                                        custom_dir_edited = true;
-                                        scan_dir_input.clear();
+                                        scan_dir_field.move_start();
                                     }
                                 }
-                                KeyCode::Char('h') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                                KeyCode::Char('e') if ctrl => {
+                                    if input_focus == 0 {
+                                        target_field.move_end();
+                                    } else {
+                                        scan_dir_field.move_end();
+                                    }
+                                }
+                                KeyCode::Char('k') if ctrl => {
+                                    if input_focus == 0 {
+                                        target_field.kill_to_end();
+                                        sync_scan_dir(&target_field.value, custom_dir_edited, &mut scan_dir_field);
+                                    } else {
+                                        custom_dir_edited = true;
+                                        scan_dir_field.kill_to_end();
+                                    }
+                                }
+                                KeyCode::Char('u') if ctrl => {
+                                    if input_focus == 0 {
+                                        target_field.clear();
+                                        sync_scan_dir(&target_field.value, custom_dir_edited, &mut scan_dir_field);
+                                    } else {
+                                        custom_dir_edited = true;
+                                        scan_dir_field.clear();
+                                    }
+                                }
+                                KeyCode::Char('h') if ctrl => {
                                     history_records = load_history_records();
                                     history_cursor = 0;
                                     modal = ModalKind::HistoryOverlay;
                                 }
-                                KeyCode::Char('q') if key.modifiers.contains(KeyModifiers::CONTROL) => break,
+                                KeyCode::Char('q') if ctrl => break,
+                                KeyCode::Left => {
+                                    if input_focus == 0 {
+                                        target_field.move_left();
+                                    } else {
+                                        scan_dir_field.move_left();
+                                    }
+                                }
+                                KeyCode::Right => {
+                                    if input_focus == 0 {
+                                        target_field.move_right();
+                                    } else {
+                                        scan_dir_field.move_right();
+                                    }
+                                }
+                                KeyCode::Home => {
+                                    if input_focus == 0 {
+                                        target_field.move_start();
+                                    } else {
+                                        scan_dir_field.move_start();
+                                    }
+                                }
+                                KeyCode::End => {
+                                    if input_focus == 0 {
+                                        target_field.move_end();
+                                    } else {
+                                        scan_dir_field.move_end();
+                                    }
+                                }
                                 KeyCode::Backspace => {
                                     if input_focus == 0 {
-                                        target_input.pop();
-                                        if !custom_dir_edited {
-                                            let (_, host) = normalize_target(&target_input);
-                                            scan_dir_input = default_scan_dir_for(&host, &run_stamp);
-                                        }
+                                        target_field.backspace();
+                                        sync_scan_dir(&target_field.value, custom_dir_edited, &mut scan_dir_field);
                                     } else {
                                         custom_dir_edited = true;
-                                        scan_dir_input.pop();
+                                        scan_dir_field.backspace();
+                                    }
+                                }
+                                KeyCode::Delete => {
+                                    if input_focus == 0 {
+                                        target_field.delete();
+                                        sync_scan_dir(&target_field.value, custom_dir_edited, &mut scan_dir_field);
+                                    } else {
+                                        custom_dir_edited = true;
+                                        scan_dir_field.delete();
                                     }
                                 }
                                 KeyCode::Esc => break,
-                                KeyCode::Char(c) => {
+                                KeyCode::Char(c) if !ctrl && !alt => {
                                     if input_focus == 0 {
-                                        target_input.push(c);
-                                        if !custom_dir_edited {
-                                            let (_, host) = normalize_target(&target_input);
-                                            scan_dir_input = default_scan_dir_for(&host, &run_stamp);
-                                        }
+                                        target_field.insert_char(c);
+                                        sync_scan_dir(&target_field.value, custom_dir_edited, &mut scan_dir_field);
                                     } else {
                                         custom_dir_edited = true;
-                                        scan_dir_input.push(c);
+                                        scan_dir_field.insert_char(c);
                                     }
                                 }
                                 _ => {}
@@ -635,7 +825,10 @@ async fn main() -> io::Result<()> {
                                 }
                                 continue;
                             }
-                            ModalKind::HistoryOverlay | ModalKind::None => {}
+                            ModalKind::HistoryOverlay
+                            | ModalKind::HistoryDeleteConfirm
+                            | ModalKind::HistoryClearConfirm
+                            | ModalKind::None => {}
                         }
 
                         if show_results {
@@ -702,9 +895,41 @@ async fn main() -> io::Result<()> {
                                 history_cursor = 0;
                                 modal = ModalKind::HistoryOverlay;
                             }
+                            KeyCode::Char('d') => {
+                                show_debug_logs = !show_debug_logs;
+                                auto_scroll = true;
+                            }
                             KeyCode::Tab | KeyCode::Char('r') => {
-                                results_scroll = 0;
-                                show_results = !show_results;
+                                let can_open = results_available(&UiState {
+                                    screen,
+                                    modal,
+                                    session: &session,
+                                    viewed_stage,
+                                    show_results,
+                                    logs: &logs,
+                                    scroll_offset,
+                                    auto_scroll,
+                                    spinner_frame,
+                                    target_input: &target_field.value,
+                                    target_cursor: target_field.cursor,
+                                    scan_dir_input: &scan_dir_field.value,
+                                    scan_dir_cursor: scan_dir_field.cursor,
+                                    input_focus,
+                                    sudo_input: &sudo_input,
+                                    save_path_input: &save_path_input,
+                                    results_scroll,
+                                    save_notice: save_notice.as_deref(),
+                                    verify_cursor,
+                                    stage_running,
+                                    show_debug_logs,
+                                    read_only_history,
+                                    history_records: &history_records,
+                                    history_cursor,
+                                });
+                                if can_open {
+                                    results_scroll = 0;
+                                    show_results = !show_results;
+                                }
                             }
                             KeyCode::Char(c) if ('1'..='5').contains(&c) => {
                                 let idx = (c as usize) - ('1' as usize);
@@ -926,4 +1151,28 @@ fn spawn_stage(
     tokio::spawn(async move {
         run_stage(ctx, stage).await;
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn input_field_ctrl_a_and_ctrl_k_work() {
+        let mut f = InputField::new("http://example.com/api".into());
+        assert_eq!(f.cursor, 22);
+        f.move_start();
+        assert_eq!(f.cursor, 0);
+        for _ in 0..7 {
+            f.move_right();
+        }
+        assert_eq!(f.cursor, 7);
+        f.kill_to_end();
+        assert_eq!(f.value, "http://");
+        assert_eq!(f.cursor, 7);
+        f.insert_str("test.local");
+        assert_eq!(f.value, "http://test.local");
+        f.backspace();
+        assert_eq!(f.value, "http://test.loca");
+    }
 }

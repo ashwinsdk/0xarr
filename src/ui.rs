@@ -9,13 +9,25 @@ use crate::model::{
     APP_VERSION,
 };
 
-pub const BG_NEAR_BLACK: Color = Color::Rgb(30, 30, 30);
+pub const BG_MAIN: Color = Color::Rgb(9, 9, 9);
+pub const BG_SURFACE: Color = Color::Rgb(23, 23, 23);
+pub const BG_ELEVATED: Color = Color::Rgb(38, 38, 38);
+pub const FG_PRIMARY: Color = Color::Rgb(230, 230, 230);
+pub const FG_SECONDARY: Color = Color::Rgb(163, 163, 163);
+pub const ACCENT_GREEN: Color = Color::Rgb(101, 229, 114);
+pub const ACCENT_BLUE: Color = Color::Rgb(97, 139, 255);
+pub const ACCENT_PURPLE: Color = Color::Rgb(189, 131, 255);
+pub const ACCENT_CYAN: Color = Color::Rgb(99, 214, 229);
+pub const ACCENT_AMBER: Color = Color::Rgb(231, 189, 114);
+pub const ACCENT_RED: Color = Color::Rgb(255, 107, 107);
 
-const ASCII_LOGO: [&str; 4] = [
-    r"  ___  __  ____ _ _ __ _ __ ",
-    r" / _ \ \ \/ / _` | '__| '__|",
-    r"| | | | >  < (_| | |  | |   ",
-    r" \___/ /_/\_\__,_|_|  |_|   ",
+const ASCII_LOGO: [&str; 6] = [
+    " ██████╗ ██╗  ██╗ █████╗ ██████╗ ██████╗ ",
+    "██╔═████╗╚██╗██╔╝██╔══██╗██╔══██╗██╔══██╗",
+    "██║██╔██║ ╚███╔╝ ███████║██████╔╝██████╔╝",
+    "████╔╝██║ ██╔██╗ ██╔══██║██╔══██╗██╔══██╗",
+    "╚██████╔╝██╔╝ ██╗██║  ██║██║  ██║██║  ██║",
+    " ╚═════╝ ╚═╝  ╚═╝╚═╝  ╚═╝╚═╝  ╚═╝╚═╝  ╚═╝",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,6 +45,8 @@ pub enum ModalKind {
     QuitCleanupConfirm,
     SavePathPrompt,
     HistoryOverlay,
+    HistoryDeleteConfirm,
+    HistoryClearConfirm,
 }
 
 #[derive(Default)]
@@ -64,7 +78,9 @@ pub struct UiState<'a> {
     pub auto_scroll: bool,
     pub spinner_frame: usize,
     pub target_input: &'a str,
+    pub target_cursor: usize,
     pub scan_dir_input: &'a str,
+    pub scan_dir_cursor: usize,
     pub input_focus: usize,
     pub sudo_input: &'a str,
     pub save_path_input: &'a str,
@@ -72,28 +88,59 @@ pub struct UiState<'a> {
     pub save_notice: Option<&'a str>,
     pub verify_cursor: usize,
     pub stage_running: bool,
+    pub show_debug_logs: bool,
     pub read_only_history: bool,
     pub history_records: &'a [HistoryRecord],
     pub history_cursor: usize,
 }
 
+pub fn results_available(ui: &UiState<'_>) -> bool {
+    if ui.read_only_history {
+        return true;
+    }
+    let manual_done = !matches!(ui.session.stage(StageId::ManualTests).status, StepStatus::Pending | StepStatus::Running);
+    let any_findings = !ui.session.recon_summary.is_empty()
+        || !ui.session.ffuf_endpoints.is_empty()
+        || !ui.session.nuclei_findings.is_empty()
+        || !ui.session.manual_findings.is_empty();
+    manual_done || (!ui.stage_running && any_findings)
+}
+
 pub fn render(f: &mut Frame, ui: &UiState<'_>) -> UiHitboxes {
     let mut hb = UiHitboxes::default();
     let area = f.area();
-    f.render_widget(Block::default().style(Style::default().bg(BG_NEAR_BLACK)), area);
+    f.render_widget(Block::default().style(Style::default().bg(BG_MAIN)), area);
 
     if ui.screen == ScreenMode::TargetInput {
-        render_target_input(
-            f,
-            area,
-            ui.target_input,
-            ui.scan_dir_input,
-            ui.input_focus,
-            ui.history_records.len(),
-            &mut hb,
-        );
-        if ui.modal == ModalKind::HistoryOverlay {
-            render_history_overlay(f, area, ui.history_records, ui.history_cursor, &mut hb);
+        render_target_input(f, area, ui, &mut hb);
+        match ui.modal {
+            ModalKind::HistoryOverlay => {
+                render_history_overlay(f, area, ui.history_records, ui.history_cursor, &mut hb);
+            }
+            ModalKind::HistoryDeleteConfirm => {
+                let target_label = ui
+                    .history_records
+                    .get(ui.history_cursor)
+                    .map(|r| format!("{} ({})", r.session.target, r.session.started_at))
+                    .unwrap_or_else(|| "selected record".into());
+                render_confirm_modal(
+                    f,
+                    area,
+                    " Delete History Record ",
+                    &format!("Delete scan history for {target_label}? [y/N]"),
+                    "Press 'y' to permanently delete this history file, or 'n' / Esc to cancel.",
+                );
+            }
+            ModalKind::HistoryClearConfirm => {
+                render_confirm_modal(
+                    f,
+                    area,
+                    " Clear All Scan History ",
+                    &format!("Delete all {} saved history records? [y/N]", ui.history_records.len()),
+                    "This action is irreversible. Press 'y' to clear all history, or 'n' / Esc to cancel.",
+                );
+            }
+            _ => {}
         }
         return hb;
     }
@@ -105,9 +152,10 @@ pub fn render(f: &mut Frame, ui: &UiState<'_>) -> UiHitboxes {
         .split(area);
 
     if area.width >= 95 {
+        let sidebar_w = if area.width >= 110 { 46 } else { 34 };
         let body = Layout::default()
             .direction(Direction::Horizontal)
-            .constraints([Constraint::Length(34), Constraint::Min(30)])
+            .constraints([Constraint::Length(sidebar_w), Constraint::Min(30)])
             .split(root[0]);
 
         render_left_column(f, body[0], ui, &mut hb);
@@ -162,6 +210,29 @@ pub fn render(f: &mut Frame, ui: &UiState<'_>) -> UiHitboxes {
         ModalKind::HistoryOverlay => {
             render_history_overlay(f, area, ui.history_records, ui.history_cursor, &mut hb)
         }
+        ModalKind::HistoryDeleteConfirm => {
+            let target_label = ui
+                .history_records
+                .get(ui.history_cursor)
+                .map(|r| format!("{} ({})", r.session.target, r.session.started_at))
+                .unwrap_or_else(|| "selected record".into());
+            render_confirm_modal(
+                f,
+                area,
+                " Delete History Record ",
+                &format!("Delete scan history for {target_label}? [y/N]"),
+                "Press 'y' to permanently delete this history file, or 'n' / Esc to cancel.",
+            );
+        }
+        ModalKind::HistoryClearConfirm => {
+            render_confirm_modal(
+                f,
+                area,
+                " Clear All Scan History ",
+                &format!("Delete all {} saved history records? [y/N]", ui.history_records.len()),
+                "This action is irreversible. Press 'y' to clear all history, or 'n' / Esc to cancel.",
+            );
+        }
     }
 
     hb
@@ -177,83 +248,161 @@ fn tail_slice(s: &str, max_chars: usize) -> String {
     }
 }
 
-fn render_target_input(
-    f: &mut Frame,
-    area: Rect,
-    target_input: &str,
-    scan_dir_input: &str,
-    input_focus: usize,
-    history_count: usize,
-    hb: &mut UiHitboxes,
-) {
+fn render_input_spans<'a>(
+    value: &str,
+    cursor_byte: usize,
+    focused: bool,
+    max_chars: usize,
+    bold: bool,
+) -> Vec<Span<'a>> {
+    let char_indices: Vec<(usize, char)> = value.char_indices().collect();
+    let total_chars = char_indices.len();
+    let cursor_char = value[..cursor_byte.min(value.len())].chars().count();
+
+    let (start_char, show_prefix) = if total_chars <= max_chars {
+        (0, false)
+    } else {
+        let half = max_chars / 2;
+        let start = cursor_char.saturating_sub(half).min(total_chars.saturating_sub(max_chars));
+        (start, start > 0)
+    };
+    let end_char = (start_char + max_chars).min(total_chars);
+
+    let mut spans = Vec::new();
+    let text_style = if bold {
+        Style::default().fg(FG_PRIMARY).add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(FG_PRIMARY)
+    };
+
+    if show_prefix {
+        spans.push(Span::styled("...", Style::default().fg(FG_SECONDARY)));
+    }
+
+    let before: String = char_indices[start_char..cursor_char.clamp(start_char, end_char)]
+        .iter()
+        .map(|(_, c)| *c)
+        .collect();
+    if !before.is_empty() {
+        spans.push(Span::styled(before, text_style));
+    }
+
+    if focused {
+        if cursor_char < end_char {
+            let cur_ch = char_indices[cursor_char].1.to_string();
+            spans.push(Span::styled(
+                cur_ch,
+                Style::default().bg(ACCENT_CYAN).fg(BG_MAIN).add_modifier(Modifier::BOLD),
+            ));
+            let after: String = char_indices[(cursor_char + 1)..end_char]
+                .iter()
+                .map(|(_, c)| *c)
+                .collect();
+            if !after.is_empty() {
+                spans.push(Span::styled(after, text_style));
+            }
+        } else {
+            spans.push(Span::styled(
+                " ",
+                Style::default().bg(ACCENT_CYAN).fg(BG_MAIN),
+            ));
+        }
+    } else {
+        let rest: String = char_indices[cursor_char.clamp(start_char, end_char)..end_char]
+            .iter()
+            .map(|(_, c)| *c)
+            .collect();
+        if !rest.is_empty() {
+            spans.push(Span::styled(rest, text_style));
+        }
+    }
+
+    spans
+}
+
+fn render_target_input(f: &mut Frame, area: Rect, ui: &UiState<'_>, hb: &mut UiHitboxes) {
     let w_pct = if area.width < 70 { 94 } else { 72 };
-    let popup = centered_rect(w_pct, 18, area);
+    let show_big_logo = area.height >= 22 && area.width >= 64;
+    let popup_h = if show_big_logo { 20 } else { 15 };
+    let popup = centered_rect(w_pct, popup_h, area);
     f.render_widget(Clear, popup);
 
     let block = Block::default()
         .title(format!(" 0xarr v{APP_VERSION} // AWS Lab Target "))
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::Green))
-        .style(Style::default().bg(BG_NEAR_BLACK).fg(Color::White));
+        .border_style(Style::default().fg(ACCENT_GREEN))
+        .style(Style::default().bg(BG_SURFACE).fg(FG_PRIMARY));
 
     let inner = block.inner(popup);
     f.render_widget(block, popup);
 
-    let max_input_w = inner.width.saturating_sub(6) as usize;
-    let visible_target = tail_slice(target_input, max_input_w.max(10));
-    let visible_dir = tail_slice(scan_dir_input, max_input_w.max(10));
+    let max_input_w = inner.width.saturating_sub(8) as usize;
 
     let mut lines = Vec::new();
     let mut logo_rows = 0u16;
-    if area.height >= 20 {
+    if show_big_logo && inner.width >= 42 {
         for row in ASCII_LOGO {
             lines.push(Line::from(Span::styled(
                 row,
-                Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
+                Style::default().fg(ACCENT_GREEN).add_modifier(Modifier::BOLD),
             )));
             logo_rows += 1;
         }
+    } else {
+        lines.push(Line::from(Span::styled(
+            " 0xarr",
+            Style::default().fg(ACCENT_GREEN).add_modifier(Modifier::BOLD),
+        )));
+        logo_rows += 1;
     }
     lines.push(Line::from(Span::styled(
         format!("  v{APP_VERSION}  |  Tor-Routed Security Lab"),
-        Style::default().fg(Color::DarkGray),
+        Style::default().fg(FG_SECONDARY),
     )));
     lines.push(Line::from(""));
 
     let target_row_y = inner.y + logo_rows + 2;
     hb.target_field = Some(Rect::new(inner.x, target_row_y, inner.width, 2));
 
-    let t_label_col = if input_focus == 0 { Color::Cyan } else { Color::Gray };
+    let t_label_col = if ui.input_focus == 0 { ACCENT_CYAN } else { FG_SECONDARY };
     lines.push(Line::from(Span::styled(
         "1. Target URL / Host (http://, https://, or bare host):",
         Style::default().fg(t_label_col),
     )));
-    lines.push(Line::from(vec![
-        Span::styled(
-            if input_focus == 0 { " > " } else { "   " },
-            Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(visible_target, Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
-        Span::styled(if input_focus == 0 { "_" } else { "" }, Style::default().fg(Color::Cyan)),
-    ]));
+    let mut t_spans = vec![Span::styled(
+        if ui.input_focus == 0 { " > " } else { "   " },
+        Style::default().fg(ACCENT_GREEN).add_modifier(Modifier::BOLD),
+    )];
+    t_spans.extend(render_input_spans(
+        ui.target_input,
+        ui.target_cursor,
+        ui.input_focus == 0,
+        max_input_w.max(10),
+        true,
+    ));
+    lines.push(Line::from(t_spans));
     lines.push(Line::from(""));
 
     let dir_row_y = target_row_y + 3;
     hb.scan_dir_field = Some(Rect::new(inner.x, dir_row_y, inner.width, 2));
 
-    let d_label_col = if input_focus == 1 { Color::Cyan } else { Color::Gray };
+    let d_label_col = if ui.input_focus == 1 { ACCENT_CYAN } else { FG_SECONDARY };
     lines.push(Line::from(Span::styled(
         "2. Scan Output Directory (unique per URL/run):",
         Style::default().fg(d_label_col),
     )));
-    lines.push(Line::from(vec![
-        Span::styled(
-            if input_focus == 1 { " > " } else { "   " },
-            Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(visible_dir, Style::default().fg(Color::White)),
-        Span::styled(if input_focus == 1 { "_" } else { "" }, Style::default().fg(Color::Cyan)),
-    ]));
+    let mut d_spans = vec![Span::styled(
+        if ui.input_focus == 1 { " > " } else { "   " },
+        Style::default().fg(ACCENT_GREEN).add_modifier(Modifier::BOLD),
+    )];
+    d_spans.extend(render_input_spans(
+        ui.scan_dir_input,
+        ui.scan_dir_cursor,
+        ui.input_focus == 1,
+        max_input_w.max(10),
+        false,
+    ));
+    lines.push(Line::from(d_spans));
     lines.push(Line::from(""));
 
     let btn_y = dir_row_y + 3;
@@ -263,14 +412,14 @@ fn render_target_input(
     hb.btn_quit = Some(Rect::new(inner.x + third * 2, btn_y, inner.width.saturating_sub(third * 2), 1));
 
     lines.push(Line::from(vec![
-        Span::styled("[Enter] Start  ", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)),
-        Span::styled("[Tab] Switch  ", Style::default().fg(Color::DarkGray)),
-        Span::styled("[Ctrl+U] Clear  ", Style::default().fg(Color::DarkGray)),
+        Span::styled("[Enter] Start  ", Style::default().fg(ACCENT_GREEN).add_modifier(Modifier::BOLD)),
+        Span::styled("[Tab] Switch  ", Style::default().fg(ACCENT_BLUE)),
+        Span::styled("[Ctrl+A/K/U] Edit  ", Style::default().fg(FG_SECONDARY)),
         Span::styled(
-            format!("[Ctrl+H] History ({history_count})  "),
-            Style::default().fg(Color::Cyan),
+            format!("[Ctrl+H] History ({})  ", ui.history_records.len()),
+            Style::default().fg(ACCENT_PURPLE),
         ),
-        Span::styled("[Esc] Quit", Style::default().fg(Color::Red)),
+        Span::styled("[Esc] Quit", Style::default().fg(ACCENT_RED)),
     ]));
 
     let para = Paragraph::new(lines).wrap(Wrap { trim: false });
@@ -278,8 +427,8 @@ fn render_target_input(
 }
 
 fn render_left_column(f: &mut Frame, area: Rect, ui: &UiState<'_>, hb: &mut UiHitboxes) {
-    let show_big_logo = area.height >= 22;
-    let logo_h = if show_big_logo { 7 } else { 3 };
+    let show_big_logo = area.height >= 24 && area.width >= 44;
+    let logo_h = if show_big_logo { 9 } else { 3 };
 
     let cols = Layout::default()
         .direction(Direction::Vertical)
@@ -291,25 +440,25 @@ fn render_left_column(f: &mut Frame, area: Rect, ui: &UiState<'_>, hb: &mut UiHi
         for row in ASCII_LOGO {
             logo_lines.push(Line::from(Span::styled(
                 row,
-                Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
+                Style::default().fg(ACCENT_GREEN).add_modifier(Modifier::BOLD),
             )));
         }
         logo_lines.push(Line::from(Span::styled(
-            format!("           v{APP_VERSION}"),
-            Style::default().fg(Color::DarkGray),
+            format!("  v{APP_VERSION}  //  Tor Security Lab"),
+            Style::default().fg(FG_SECONDARY),
         )));
     } else {
         logo_lines.push(Line::from(vec![
-            Span::styled(" 0xarr ", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)),
-            Span::styled(format!("v{APP_VERSION}"), Style::default().fg(Color::DarkGray)),
+            Span::styled(" 0xarr ", Style::default().fg(ACCENT_GREEN).add_modifier(Modifier::BOLD)),
+            Span::styled(format!("v{APP_VERSION}"), Style::default().fg(FG_SECONDARY)),
         ]));
     }
 
     let logo_box = Paragraph::new(logo_lines).block(
         Block::default()
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(Color::Green))
-            .style(Style::default().bg(BG_NEAR_BLACK)),
+            .border_style(Style::default().fg(ACCENT_GREEN))
+            .style(Style::default().bg(BG_SURFACE)),
     );
     f.render_widget(logo_box, cols[0]);
 
@@ -317,8 +466,16 @@ fn render_left_column(f: &mut Frame, area: Rect, ui: &UiState<'_>, hb: &mut UiHi
 }
 
 fn render_compact_header(f: &mut Frame, area: Rect, ui: &UiState<'_>, hb: &mut UiHitboxes) {
-    let active = ui.session.stage(ui.session.current_stage);
-    let eta = format_eta(remaining_eta_secs(ui.session));
+    let done_stages = StageId::SIDEBAR
+        .iter()
+        .filter(|id| matches!(ui.session.stage(**id).status, StepStatus::Done | StepStatus::Warn | StepStatus::Skipped))
+        .count();
+    let rem = remaining_eta_secs(ui.session);
+    let eta_str = if done_stages == StageId::SIDEBAR.len() && !ui.stage_running {
+        "Complete".to_string()
+    } else {
+        format!("ETA {}", format_eta(rem))
+    };
     let mode_tag = if ui.read_only_history { " [READ-ONLY]" } else { "" };
 
     let mut stage_spans: Vec<Span> = Vec::new();
@@ -327,7 +484,7 @@ fn render_compact_header(f: &mut Frame, area: Rect, ui: &UiState<'_>, hb: &mut U
         let st = ui.session.stage(*st_id);
         let g = st.status.glyph(ui.spinner_frame);
         let col = if st.id == ui.viewed_stage {
-            Color::Cyan
+            ACCENT_CYAN
         } else {
             status_color(st.status)
         };
@@ -339,11 +496,11 @@ fn render_compact_header(f: &mut Frame, area: Rect, ui: &UiState<'_>, hb: &mut U
 
     let lines = vec![
         Line::from(vec![
-            Span::styled(" 0xarr ", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)),
-            Span::styled(format!("v{APP_VERSION}{mode_tag}"), Style::default().fg(Color::DarkGray)),
+            Span::styled(" 0xarr ", Style::default().fg(ACCENT_GREEN).add_modifier(Modifier::BOLD)),
+            Span::styled(format!("v{APP_VERSION}{mode_tag}"), Style::default().fg(FG_SECONDARY)),
             Span::styled(
-                format!(" | {} ({}/{}) | ETA: {eta}", active.id.title(), active.done_count(), active.total_count()),
-                Style::default().fg(Color::Cyan),
+                format!(" | Stages ({done_stages}/{}) | {eta_str}", StageId::SIDEBAR.len()),
+                Style::default().fg(ACCENT_CYAN),
             ),
         ]),
         Line::from(stage_spans),
@@ -352,8 +509,8 @@ fn render_compact_header(f: &mut Frame, area: Rect, ui: &UiState<'_>, hb: &mut U
     let header = Paragraph::new(lines).block(
         Block::default()
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(Color::Green))
-            .style(Style::default().bg(BG_NEAR_BLACK)),
+            .border_style(Style::default().fg(ACCENT_GREEN))
+            .style(Style::default().bg(BG_SURFACE)),
     );
     f.render_widget(header, area);
 }
@@ -381,38 +538,111 @@ fn render_sidebar_stages(f: &mut Frame, area: Rect, ui: &UiState<'_>, hb: &mut U
 
             let style = if is_viewed {
                 Style::default()
-                    .bg(Color::Rgb(45, 45, 48))
-                    .fg(Color::White)
+                    .bg(BG_ELEVATED)
+                    .fg(FG_PRIMARY)
                     .add_modifier(Modifier::BOLD)
             } else {
-                Style::default().fg(Color::Gray)
+                Style::default().fg(FG_SECONDARY)
             };
 
             ListItem::new(Line::from(vec![
-                Span::styled(format!("{prefix} "), Style::default().fg(Color::Cyan)),
+                Span::styled(format!("{prefix} "), Style::default().fg(ACCENT_CYAN)),
                 Span::styled(format!("{glyph} "), Style::default().fg(color)),
                 Span::styled(format!("{}. {}{}", idx + 1, st.id.title(), progress), style),
             ]))
         })
         .collect();
 
-    let active = ui.session.stage(ui.session.current_stage);
-    let eta = format_eta(remaining_eta_secs(ui.session));
-    let title = format!(
-        " Stages ({}/{}) | ETA {eta} ",
-        active.done_count(),
-        active.total_count()
-    );
+    let done_stages = StageId::SIDEBAR
+        .iter()
+        .filter(|id| matches!(ui.session.stage(**id).status, StepStatus::Done | StepStatus::Warn | StepStatus::Skipped))
+        .count();
+    let total_stages = StageId::SIDEBAR.len();
+    let rem = remaining_eta_secs(ui.session);
+    let eta_part = if done_stages == total_stages && !ui.stage_running {
+        "Complete".to_string()
+    } else {
+        format!("ETA {}", format_eta(rem))
+    };
+    let title = format!(" Stages ({done_stages}/{total_stages}) | {eta_part} ");
 
     let list = List::new(items).block(
         Block::default()
             .title(title)
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(Color::Blue))
-            .style(Style::default().bg(BG_NEAR_BLACK)),
+            .border_style(Style::default().fg(ACCENT_BLUE))
+            .style(Style::default().bg(BG_SURFACE)),
     );
 
     f.render_widget(list, area);
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompactLogLine {
+    pub timestamp: String,
+    pub level: LogLevel,
+    pub message: String,
+    pub count: usize,
+}
+
+fn log_collapse_key(entry: &LogEntry) -> Option<String> {
+    let clean = sanitize_for_tui(&entry.message);
+    let lower = clean.to_ascii_lowercase();
+    if lower.contains("403 forbidden") || lower.contains("status: 403") || lower.contains("[status: 403") {
+        return Some("403_forbidden".to_string());
+    }
+    if lower.contains("ffuf") && lower.contains("status:") {
+        return Some("ffuf_status".to_string());
+    }
+    if entry.level == LogLevel::Debug && clean.starts_with('[') && clean.contains("Status:") {
+        return Some("tool_status_line".to_string());
+    }
+    None
+}
+
+pub fn compact_stage_logs(
+    logs: &[LogEntry],
+    stage: StageId,
+    include_debug: bool,
+) -> (Vec<CompactLogLine>, usize) {
+    let stage_logs: Vec<&LogEntry> = logs.iter().filter(|l| l.stage == stage).collect();
+    let total_stage_lines = stage_logs.len();
+    let mut out: Vec<CompactLogLine> = Vec::new();
+
+    for entry in stage_logs {
+        if !include_debug && entry.level == LogLevel::Debug {
+            continue;
+        }
+        let clean = sanitize_for_tui(&entry.message);
+        let key = log_collapse_key(entry);
+
+        if let Some(last) = out.last_mut() {
+            let same_exact = last.level == entry.level && last.message == clean;
+            let same_key = key.is_some()
+                && last.level == entry.level
+                && log_collapse_key(&LogEntry {
+                    timestamp: last.timestamp.clone(),
+                    stage,
+                    level: last.level,
+                    message: last.message.clone(),
+                }) == key;
+
+            if same_exact || same_key {
+                last.count += 1;
+                last.timestamp = entry.timestamp.clone();
+                continue;
+            }
+        }
+
+        out.push(CompactLogLine {
+            timestamp: entry.timestamp.clone(),
+            level: entry.level,
+            message: clean,
+            count: 1,
+        });
+    }
+
+    (out, total_stage_lines)
 }
 
 fn render_main_pane(f: &mut Frame, area: Rect, ui: &UiState<'_>, hb: &mut UiHitboxes) {
@@ -442,11 +672,11 @@ fn render_main_pane(f: &mut Frame, area: Rect, ui: &UiState<'_>, hb: &mut UiHitb
             hb.verify_items.push((i, Rect::new(chunks[0].x + 1, row_y, chunks[0].width.saturating_sub(2), 2)));
 
             let mark = if item.checked { "[x]" } else { "[ ]" };
-            let mark_color = if item.checked { Color::Green } else { Color::Yellow };
+            let mark_color = if item.checked { ACCENT_GREEN } else { ACCENT_AMBER };
             let style = if i == ui.verify_cursor {
-                Style::default().bg(Color::Rgb(45, 45, 48)).fg(Color::White)
+                Style::default().bg(BG_ELEVATED).fg(FG_PRIMARY)
             } else {
-                Style::default().fg(Color::Gray)
+                Style::default().fg(FG_SECONDARY)
             };
             rows.push(ListItem::new(Line::from(vec![
                 Span::styled(format!(" {mark} "), Style::default().fg(mark_color)),
@@ -454,7 +684,7 @@ fn render_main_pane(f: &mut Frame, area: Rect, ui: &UiState<'_>, hb: &mut UiHitb
             ])));
             rows.push(ListItem::new(Line::from(Span::styled(
                 format!("     {}", item.detail),
-                Style::default().fg(Color::DarkGray),
+                Style::default().fg(FG_SECONDARY),
             ))));
         }
 
@@ -462,8 +692,8 @@ fn render_main_pane(f: &mut Frame, area: Rect, ui: &UiState<'_>, hb: &mut UiHitb
             Block::default()
                 .title(format!(" Server-Side Verification ([Space]/Click toggle, [Enter] -> Cleanup){ro_tag} "))
                 .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::Yellow))
-                .style(Style::default().bg(BG_NEAR_BLACK)),
+                .border_style(Style::default().fg(ACCENT_AMBER))
+                .style(Style::default().bg(BG_SURFACE)),
         );
         f.render_widget(list, chunks[0]);
     } else {
@@ -480,7 +710,7 @@ fn render_main_pane(f: &mut Frame, area: Rect, ui: &UiState<'_>, hb: &mut UiHitb
                     .unwrap_or_default();
                 ListItem::new(Line::from(vec![
                     Span::styled(format!(" {glyph} "), Style::default().fg(col)),
-                    Span::styled(s.label.clone(), Style::default().fg(Color::White)),
+                    Span::styled(s.label.clone(), Style::default().fg(FG_PRIMARY)),
                     Span::styled(detail, Style::default().fg(col)),
                 ]))
             })
@@ -490,20 +720,16 @@ fn render_main_pane(f: &mut Frame, area: Rect, ui: &UiState<'_>, hb: &mut UiHitb
             Block::default()
                 .title(format!(" {} Checklist (Est ~{stage_eta}){ro_tag} ", stage.id.title()))
                 .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::Cyan))
-                .style(Style::default().bg(BG_NEAR_BLACK)),
+                .border_style(Style::default().fg(ACCENT_CYAN))
+                .style(Style::default().bg(BG_SURFACE)),
         );
         f.render_widget(list, chunks[0]);
     }
 
-    let stage_logs: Vec<&LogEntry> = ui
-        .logs
-        .iter()
-        .filter(|l| l.stage == ui.viewed_stage)
-        .collect();
+    let (compacted, total_raw) = compact_stage_logs(ui.logs, ui.viewed_stage, ui.show_debug_logs);
 
     let inner_height = chunks[1].height.saturating_sub(2) as usize;
-    let total = stage_logs.len();
+    let total = compacted.len();
     let max_offset = total.saturating_sub(inner_height);
     let offset = if ui.auto_scroll {
         max_offset
@@ -511,22 +737,29 @@ fn render_main_pane(f: &mut Frame, area: Rect, ui: &UiState<'_>, hb: &mut UiHitb
         ui.scroll_offset.min(max_offset)
     };
 
-    let visible_lines: Vec<Line> = stage_logs
+    let visible_lines: Vec<Line> = compacted
         .iter()
         .skip(offset)
         .take(inner_height.max(1))
         .map(|entry| {
             let (tag_col, msg_col) = match entry.level {
-                LogLevel::Info => (Color::Green, Color::White),
-                LogLevel::Warn => (Color::Yellow, Color::Yellow),
-                LogLevel::Error => (Color::Red, Color::Red),
-                LogLevel::Debug => (Color::Cyan, Color::Gray),
+                LogLevel::Info => (ACCENT_GREEN, FG_PRIMARY),
+                LogLevel::Warn => (ACCENT_AMBER, ACCENT_AMBER),
+                LogLevel::Error => (ACCENT_RED, ACCENT_RED),
+                LogLevel::Debug => (ACCENT_PURPLE, FG_SECONDARY),
             };
-            Line::from(vec![
-                Span::styled(format!("{} ", entry.timestamp), Style::default().fg(Color::DarkGray)),
+            let mut spans = vec![
+                Span::styled(format!("{} ", entry.timestamp), Style::default().fg(FG_SECONDARY)),
                 Span::styled(format!("{} ", entry.level.tag()), Style::default().fg(tag_col)),
-                Span::styled(sanitize_for_tui(&entry.message), Style::default().fg(msg_col)),
-            ])
+                Span::styled(entry.message.clone(), Style::default().fg(msg_col)),
+            ];
+            if entry.count > 1 {
+                spans.push(Span::styled(
+                    format!(" (x{} similar)", entry.count),
+                    Style::default().fg(ACCENT_PURPLE).add_modifier(Modifier::BOLD),
+                ));
+            }
+            Line::from(spans)
         })
         .collect();
 
@@ -535,15 +768,20 @@ fn render_main_pane(f: &mut Frame, area: Rect, ui: &UiState<'_>, hb: &mut UiHitb
     } else {
         "PAUSED (G to resume)"
     };
-    let log_title = format!(" Output ({total} lines) [{scroll_tag}] ");
+    let debug_tag = if ui.show_debug_logs {
+        "DEBUG:ON [d]"
+    } else {
+        "DEBUG:OFF [d]"
+    };
+    let log_title = format!(" Output ({total}/{total_raw} lines | {debug_tag}) [{scroll_tag}] ");
 
     let log_para = Paragraph::new(visible_lines)
         .block(
             Block::default()
                 .title(log_title)
                 .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::DarkGray))
-                .style(Style::default().bg(BG_NEAR_BLACK)),
+                .border_style(Style::default().fg(FG_SECONDARY))
+                .style(Style::default().bg(BG_SURFACE)),
         )
         .wrap(Wrap { trim: false });
 
@@ -559,32 +797,32 @@ fn render_results_pane(
 ) {
     let mut lines: Vec<Line> = Vec::new();
     lines.push(Line::from(vec![
-        Span::styled(" Target   : ", Style::default().fg(Color::DarkGray)),
-        Span::styled(session.base_url(), Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+        Span::styled(" Target   : ", Style::default().fg(FG_SECONDARY)),
+        Span::styled(session.base_url(), Style::default().fg(ACCENT_CYAN).add_modifier(Modifier::BOLD)),
     ]));
     lines.push(Line::from(vec![
-        Span::styled(" Tor Exit : ", Style::default().fg(Color::DarkGray)),
+        Span::styled(" Tor Exit : ", Style::default().fg(FG_SECONDARY)),
         Span::styled(
             session.tor_exit_ip.as_deref().unwrap_or("none"),
-            Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
+            Style::default().fg(ACCENT_GREEN).add_modifier(Modifier::BOLD),
         ),
-        Span::styled("   |   Elapsed: ", Style::default().fg(Color::DarkGray)),
+        Span::styled("   |   Elapsed: ", Style::default().fg(FG_SECONDARY)),
         Span::styled(
             format!("{}m {:02}s", session.elapsed_secs / 60, session.elapsed_secs % 60),
-            Style::default().fg(Color::White),
+            Style::default().fg(FG_PRIMARY),
         ),
     ]));
     lines.push(Line::from(""));
 
     lines.push(Line::from(Span::styled(
         "── 1. RECON SUMMARY ──────────────────────────────────────────",
-        Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
+        Style::default().fg(ACCENT_GREEN).add_modifier(Modifier::BOLD),
     )));
     if session.recon_summary.is_empty() {
-        lines.push(Line::from(Span::styled("   No recon output recorded.", Style::default().fg(Color::DarkGray))));
+        lines.push(Line::from(Span::styled("   No recon output recorded.", Style::default().fg(FG_SECONDARY))));
     } else {
         for r in &session.recon_summary {
-            lines.push(Line::from(Span::styled(format!("   {r}"), Style::default().fg(Color::White))));
+            lines.push(Line::from(Span::styled(format!("   {r}"), Style::default().fg(FG_PRIMARY))));
         }
     }
     lines.push(Line::from(""));
@@ -603,48 +841,48 @@ fn render_results_pane(
             waf_403_count,
             session.main_js_routes.len()
         ),
-        Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
+        Style::default().fg(ACCENT_GREEN).add_modifier(Modifier::BOLD),
     )));
     if waf_403_count > 0 {
         lines.push(Line::from(Span::styled(
             format!("   [403] WAF blocked {waf_403_count} fuzzed paths (grouped)"),
-            Style::default().fg(Color::Red),
+            Style::default().fg(ACCENT_RED),
         )));
     }
     if interesting_eps.is_empty() && waf_403_count == 0 {
-        lines.push(Line::from(Span::styled("   No endpoints discovered.", Style::default().fg(Color::DarkGray))));
+        lines.push(Line::from(Span::styled("   No endpoints discovered.", Style::default().fg(FG_SECONDARY))));
     } else {
         for ep in interesting_eps.iter().take(25) {
-            let col = if ep.status == 200 { Color::Green } else { Color::Yellow };
+            let col = if ep.status == 200 { ACCENT_GREEN } else { ACCENT_AMBER };
             lines.push(Line::from(vec![
                 Span::styled(format!("   [{}] ", ep.status), Style::default().fg(col)),
-                Span::styled(format!("{:<8} ", ep.length), Style::default().fg(Color::DarkGray)),
-                Span::styled(ep.path.clone(), Style::default().fg(Color::White)),
+                Span::styled(format!("{:<8} ", ep.length), Style::default().fg(FG_SECONDARY)),
+                Span::styled(ep.path.clone(), Style::default().fg(FG_PRIMARY)),
             ]));
         }
     }
     for route in session.main_js_routes.iter().take(15) {
-        lines.push(Line::from(Span::styled(format!("   [JS] {route}"), Style::default().fg(Color::Cyan))));
+        lines.push(Line::from(Span::styled(format!("   [JS] {route}"), Style::default().fg(ACCENT_CYAN))));
     }
     lines.push(Line::from(""));
 
     lines.push(Line::from(Span::styled(
         format!("── 3. VULNERABILITY FINDINGS ({} via Nuclei) ──────────────────", session.nuclei_findings.len()),
-        Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
+        Style::default().fg(ACCENT_GREEN).add_modifier(Modifier::BOLD),
     )));
     if session.nuclei_findings.is_empty() {
-        lines.push(Line::from(Span::styled("   No Nuclei findings recorded.", Style::default().fg(Color::DarkGray))));
+        lines.push(Line::from(Span::styled("   No Nuclei findings recorded.", Style::default().fg(FG_SECONDARY))));
     } else {
         for nf in &session.nuclei_findings {
             let col = match nf.severity.to_ascii_lowercase().as_str() {
-                "critical" | "high" => Color::Red,
-                "medium" => Color::Yellow,
-                _ => Color::Green,
+                "critical" | "high" => ACCENT_RED,
+                "medium" => ACCENT_AMBER,
+                _ => ACCENT_GREEN,
             };
             lines.push(Line::from(vec![
                 Span::styled(format!("   [{}] ", nf.severity.to_uppercase()), Style::default().fg(col)),
-                Span::styled(format!("{} -> ", nf.template_id), Style::default().fg(Color::White)),
-                Span::styled(nf.matched_at.clone(), Style::default().fg(Color::Cyan)),
+                Span::styled(format!("{} -> ", nf.template_id), Style::default().fg(FG_PRIMARY)),
+                Span::styled(nf.matched_at.clone(), Style::default().fg(ACCENT_CYAN)),
             ]));
         }
     }
@@ -652,13 +890,13 @@ fn render_results_pane(
 
     lines.push(Line::from(Span::styled(
         "── 4. MANUAL PROBES & WAF CHECKS ─────────────────────────────",
-        Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
+        Style::default().fg(ACCENT_GREEN).add_modifier(Modifier::BOLD),
     )));
     if session.manual_findings.is_empty() {
-        lines.push(Line::from(Span::styled("   No manual probe notes recorded.", Style::default().fg(Color::DarkGray))));
+        lines.push(Line::from(Span::styled("   No manual probe notes recorded.", Style::default().fg(FG_SECONDARY))));
     } else {
         for mf in &session.manual_findings {
-            let col = if mf.contains("403") { Color::Red } else { Color::White };
+            let col = if mf.contains("403") { ACCENT_RED } else { FG_PRIMARY };
             lines.push(Line::from(Span::styled(format!("   {mf}"), Style::default().fg(col))));
         }
     }
@@ -667,15 +905,15 @@ fn render_results_pane(
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
             format!("   {notice}"),
-            Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
+            Style::default().fg(ACCENT_GREEN).add_modifier(Modifier::BOLD),
         )));
     }
 
     let block = Block::default()
         .title(" Scan Results Summary ([Tab] Back to Stage Logs) ")
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::Cyan))
-        .style(Style::default().bg(BG_NEAR_BLACK));
+        .border_style(Style::default().fg(ACCENT_PURPLE))
+        .style(Style::default().bg(BG_SURFACE));
 
     let inner = block.inner(area);
     let chunks = Layout::default()
@@ -696,7 +934,7 @@ fn render_results_pane(
                 " Save result.md to {}/result.md? [y] Yes  [p] Custom path  [j/k/Wheel] Scroll  [Tab] Logs",
                 session.scan_dir
             ),
-            Style::default().fg(Color::Yellow),
+            Style::default().fg(ACCENT_AMBER),
         ))),
         chunks[1],
     );
@@ -704,54 +942,70 @@ fn render_results_pane(
 
 fn render_status_bar(f: &mut Frame, area: Rect, ui: &UiState<'_>, compact: bool) {
     let ts_col = match ui.session.tailscale {
-        TailscaleState::Down => Color::Green,
-        TailscaleState::Up => Color::Yellow,
-        TailscaleState::Unknown => Color::DarkGray,
+        TailscaleState::Down => ACCENT_GREEN,
+        TailscaleState::Up => ACCENT_AMBER,
+        TailscaleState::Unknown => FG_SECONDARY,
     };
     let tor_str = ui.session.tor_exit_ip.as_deref().unwrap_or("pending");
     let tor_col = if ui.session.tor_exit_ip.is_some() {
-        Color::Green
+        ACCENT_GREEN
     } else {
-        Color::Yellow
+        ACCENT_AMBER
     };
 
     let mins = ui.session.elapsed_secs / 60;
     let secs = ui.session.elapsed_secs % 60;
     let eta = format_eta(remaining_eta_secs(ui.session));
+    let can_results = results_available(ui);
+    let dbg_hint = if ui.show_debug_logs { "[d] Hide Debug" } else { "[d] Show Debug" };
 
-    let action_hint = if ui.read_only_history {
-        "[b/Esc] Back to Live  [Tab] Results  [1-5] Stage  [q] Quit"
+    let action_hint: String = if ui.read_only_history {
+        if ui.show_results {
+            "[b/Esc] Back to Live  [Tab] Logs  [y] Save  [q] Quit".into()
+        } else {
+            format!("[b/Esc] Back to Live  [Tab] Results  {dbg_hint}  [1-5] Stage  [q] Quit")
+        }
+    } else if ui.show_results {
+        "[Tab/Esc] Stage Logs  [y] Save result.md  [p] Save As  [j/k] Scroll  [q] Quit".into()
     } else if ui.stage_running {
-        "[j/k/Wheel] Scroll  [Tab] Results  [h] History  [1-5] Stage  [q] Stop/Quit"
+        format!("[j/k/Wheel] Scroll  {dbg_hint}  [1-5] Stage  [h] History  [q] Stop/Quit")
+    } else if ui.viewed_stage == StageId::ServerSideVerification {
+        if can_results {
+            "[Space] Toggle  [Enter] Cleanup  [Tab] Results  [h] History  [q] Quit".into()
+        } else {
+            "[Space] Toggle  [Enter] Cleanup  [h] History  [q] Quit".into()
+        }
+    } else if can_results {
+        format!("[Tab] Results  {dbg_hint}  [h] History  [1-5] Stage  [q] Cleanup/Quit")
     } else {
-        "[Tab] Results  [h] History  [1-5] Stage  [q] Cleanup/Quit"
+        format!("[j/k/Wheel] Scroll  {dbg_hint}  [h] History  [1-5] Stage  [q] Cleanup/Quit")
     };
 
     let info_line = Line::from(vec![
-        Span::styled(" Target: ", Style::default().fg(Color::DarkGray)),
+        Span::styled(" Target: ", Style::default().fg(FG_SECONDARY)),
         Span::styled(
             tail_slice(&ui.session.base_url(), 38),
-            Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+            Style::default().fg(ACCENT_CYAN).add_modifier(Modifier::BOLD),
         ),
-        Span::styled(" | TS: ", Style::default().fg(Color::DarkGray)),
+        Span::styled(" | TS: ", Style::default().fg(FG_SECONDARY)),
         Span::styled(
             ui.session.tailscale.label(),
             Style::default().fg(ts_col).add_modifier(Modifier::BOLD),
         ),
-        Span::styled(" | Tor: ", Style::default().fg(Color::DarkGray)),
+        Span::styled(" | Tor: ", Style::default().fg(FG_SECONDARY)),
         Span::styled(tor_str, Style::default().fg(tor_col).add_modifier(Modifier::BOLD)),
-        Span::styled(format!(" | {mins:02}:{secs:02} (ETA {eta})"), Style::default().fg(Color::DarkGray)),
+        Span::styled(format!(" | {mins:02}:{secs:02} (ETA {eta})"), Style::default().fg(FG_SECONDARY)),
     ]);
 
     let lines = if compact {
         vec![
             info_line,
-            Line::from(Span::styled(format!(" {action_hint}"), Style::default().fg(Color::Gray))),
+            Line::from(Span::styled(format!(" {action_hint}"), Style::default().fg(ACCENT_BLUE))),
         ]
     } else {
         let mut combined = info_line;
-        combined.spans.push(Span::styled(" | ", Style::default().fg(Color::DarkGray)));
-        combined.spans.push(Span::styled(action_hint, Style::default().fg(Color::Gray)));
+        combined.spans.push(Span::styled(" | ", Style::default().fg(FG_SECONDARY)));
+        combined.spans.push(Span::styled(action_hint, Style::default().fg(ACCENT_BLUE)));
         vec![combined]
     };
 
@@ -759,8 +1013,8 @@ fn render_status_bar(f: &mut Frame, area: Rect, ui: &UiState<'_>, compact: bool)
         .block(
             Block::default()
                 .borders(Borders::ALL)
-                .border_style(Style::default().fg(if ui.read_only_history { Color::Yellow } else { Color::Blue }))
-                .style(Style::default().bg(BG_NEAR_BLACK)),
+                .border_style(Style::default().fg(if ui.read_only_history { ACCENT_AMBER } else { ACCENT_BLUE }))
+                .style(Style::default().bg(BG_SURFACE)),
         )
         .wrap(Wrap { trim: false });
     f.render_widget(bar, area);
@@ -775,10 +1029,10 @@ fn render_confirm_modal(f: &mut Frame, area: Rect, title: &str, question: &str, 
         Line::from(""),
         Line::from(Span::styled(
             question,
-            Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+            Style::default().fg(ACCENT_AMBER).add_modifier(Modifier::BOLD),
         )),
         Line::from(""),
-        Line::from(Span::styled(hint, Style::default().fg(Color::Gray))),
+        Line::from(Span::styled(hint, Style::default().fg(FG_SECONDARY))),
     ];
 
     let para = Paragraph::new(text)
@@ -786,8 +1040,8 @@ fn render_confirm_modal(f: &mut Frame, area: Rect, title: &str, question: &str, 
             Block::default()
                 .title(title)
                 .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::Yellow))
-                .style(Style::default().bg(BG_NEAR_BLACK)),
+                .border_style(Style::default().fg(ACCENT_AMBER))
+                .style(Style::default().bg(BG_ELEVATED)),
         )
         .wrap(Wrap { trim: false });
     f.render_widget(para, popup);
@@ -802,24 +1056,24 @@ fn render_sudo_modal(f: &mut Frame, area: Rect, input: &str) {
     let text = vec![
         Line::from(Span::styled(
             "Enter sudo password (kept in memory only):",
-            Style::default().fg(Color::Yellow),
+            Style::default().fg(ACCENT_AMBER),
         )),
         Line::from(""),
         Line::from(vec![
-            Span::styled(" > ", Style::default().fg(Color::Green)),
-            Span::styled(masked, Style::default().fg(Color::White)),
-            Span::styled("_", Style::default().fg(Color::Cyan)),
+            Span::styled(" > ", Style::default().fg(ACCENT_GREEN)),
+            Span::styled(masked, Style::default().fg(FG_PRIMARY)),
+            Span::styled(" ", Style::default().bg(ACCENT_CYAN).fg(BG_MAIN)),
         ]),
         Line::from(""),
-        Line::from(Span::styled("[Enter] Submit   [Esc] Cancel", Style::default().fg(Color::DarkGray))),
+        Line::from(Span::styled("[Enter] Submit   [Esc] Cancel", Style::default().fg(FG_SECONDARY))),
     ];
 
     let para = Paragraph::new(text).block(
         Block::default()
             .title(" Sudo Authentication ")
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(Color::Yellow))
-            .style(Style::default().bg(BG_NEAR_BLACK)),
+            .border_style(Style::default().fg(ACCENT_AMBER))
+            .style(Style::default().bg(BG_ELEVATED)),
     );
     f.render_widget(para, popup);
 }
@@ -835,18 +1089,18 @@ fn render_save_path_modal(f: &mut Frame, area: Rect, input: &str) {
     let text = vec![
         Line::from(Span::styled(
             "Save clean Markdown report (result.md) to path:",
-            Style::default().fg(Color::Cyan),
+            Style::default().fg(ACCENT_CYAN),
         )),
         Line::from(""),
         Line::from(vec![
-            Span::styled(" > ", Style::default().fg(Color::Green)),
-            Span::styled(visible, Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
-            Span::styled("_", Style::default().fg(Color::Cyan)),
+            Span::styled(" > ", Style::default().fg(ACCENT_GREEN)),
+            Span::styled(visible, Style::default().fg(FG_PRIMARY).add_modifier(Modifier::BOLD)),
+            Span::styled(" ", Style::default().bg(ACCENT_CYAN).fg(BG_MAIN)),
         ]),
         Line::from(""),
         Line::from(Span::styled(
             "[Enter] Save   [Ctrl+U] Clear   [Esc] Cancel",
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(FG_SECONDARY),
         )),
     ];
 
@@ -854,8 +1108,8 @@ fn render_save_path_modal(f: &mut Frame, area: Rect, input: &str) {
         Block::default()
             .title(" Save Scan Report ")
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(Color::Green))
-            .style(Style::default().bg(BG_NEAR_BLACK)),
+            .border_style(Style::default().fg(ACCENT_GREEN))
+            .style(Style::default().bg(BG_ELEVATED)),
     );
     f.render_widget(para, popup);
 }
@@ -880,9 +1134,9 @@ fn render_history_overlay(
 
             let s = &rec.session;
             let row_style = if i == cursor {
-                Style::default().bg(Color::Rgb(45, 45, 48)).fg(Color::White)
+                Style::default().bg(BG_ELEVATED).fg(FG_PRIMARY).add_modifier(Modifier::BOLD)
             } else {
-                Style::default().fg(Color::Gray)
+                Style::default().fg(FG_SECONDARY)
             };
             Row::new(vec![
                 Cell::from(format!("#{}", records.len() - i)),
@@ -911,14 +1165,14 @@ fn render_history_overlay(
     )
     .header(
         Row::new(["Run", "Started", "Target", "Tor IP", "Paths", "Vulns", "Stage"])
-            .style(Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+            .style(Style::default().fg(ACCENT_CYAN).add_modifier(Modifier::BOLD)),
     )
     .block(
         Block::default()
-            .title(" Scan History (Read-Only) | [j/k/Click] Select  [Enter] Open  [Esc] Close ")
+            .title(" Scan History (Read-Only) | [j/k] Select  [Enter] Open  [d] Delete  [D] Clear All  [Esc] Close ")
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(Color::Green))
-            .style(Style::default().bg(BG_NEAR_BLACK)),
+            .border_style(Style::default().fg(ACCENT_PURPLE))
+            .style(Style::default().bg(BG_SURFACE)),
     );
 
     f.render_widget(table, popup);
@@ -973,12 +1227,12 @@ fn format_eta(secs: u64) -> String {
 
 fn status_color(status: StepStatus) -> Color {
     match status {
-        StepStatus::Pending => Color::DarkGray,
-        StepStatus::Running => Color::Cyan,
-        StepStatus::Done => Color::Green,
-        StepStatus::Warn => Color::Yellow,
-        StepStatus::Failed => Color::Red,
-        StepStatus::Skipped => Color::DarkGray,
+        StepStatus::Pending => FG_SECONDARY,
+        StepStatus::Running => ACCENT_CYAN,
+        StepStatus::Done => ACCENT_GREEN,
+        StepStatus::Warn => ACCENT_AMBER,
+        StepStatus::Failed => ACCENT_RED,
+        StepStatus::Skipped => FG_SECONDARY,
     }
 }
 
@@ -988,4 +1242,48 @@ fn centered_rect(percent_width: u16, height: u16, area: Rect) -> Rect {
     let x = area.x + (area.width.saturating_sub(w)) / 2;
     let y = area.y + (area.height.saturating_sub(h)) / 2;
     Rect::new(x, y, w, h)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filters_debug_and_collapses_repetitive_logs() {
+        let logs = vec![
+            LogEntry {
+                timestamp: "12:00:00".into(),
+                stage: StageId::EndpointDiscovery,
+                level: LogLevel::Debug,
+                message: "$ ffuf -u http://t/FUZZ".into(),
+            },
+            LogEntry {
+                timestamp: "12:00:01".into(),
+                stage: StageId::EndpointDiscovery,
+                level: LogLevel::Error,
+                message: "HTTP 403 Forbidden /admin".into(),
+            },
+            LogEntry {
+                timestamp: "12:00:02".into(),
+                stage: StageId::EndpointDiscovery,
+                level: LogLevel::Error,
+                message: "HTTP 403 Forbidden /login".into(),
+            },
+            LogEntry {
+                timestamp: "12:00:03".into(),
+                stage: StageId::EndpointDiscovery,
+                level: LogLevel::Info,
+                message: "Parsed 2 ffuf endpoints".into(),
+            },
+        ];
+
+        let (hidden_dbg, total) = compact_stage_logs(&logs, StageId::EndpointDiscovery, false);
+        assert_eq!(total, 4);
+        assert_eq!(hidden_dbg.len(), 2);
+        assert_eq!(hidden_dbg[0].count, 2);
+        assert_eq!(hidden_dbg[1].message, "Parsed 2 ffuf endpoints");
+
+        let (shown_dbg, _) = compact_stage_logs(&logs, StageId::EndpointDiscovery, true);
+        assert_eq!(shown_dbg.len(), 3);
+    }
 }

@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 
@@ -278,6 +280,8 @@ fn default_scheme() -> String {
 pub struct HistoryRecord {
     pub session: SessionState,
     pub logs: Vec<LogEntry>,
+    #[serde(skip)]
+    pub file_path: Option<PathBuf>,
 }
 
 impl SessionState {
