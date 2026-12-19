@@ -45,6 +45,29 @@ pub struct RunnerContext {
     pub sudo_password: Option<String>,
 }
 
+fn strip_ansi_and_ctrl(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                while let Some(&nc) = chars.peek() {
+                    chars.next();
+                    if nc.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            }
+        } else if c == '\r' || (c.is_control() && c != '\t') {
+            continue;
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 impl RunnerContext {
     fn base_url(&self) -> String {
         format!("{}://{}", self.scheme, self.target)
@@ -83,6 +106,8 @@ impl RunnerContext {
 
         let mut cmd = Command::new(program);
         cmd.args(args)
+            .env("TERM", "dumb")
+            .env("NO_COLOR", "1")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
@@ -123,9 +148,12 @@ impl RunnerContext {
             let mut buf = String::new();
             if let Some(out) = stdout {
                 let mut lines = BufReader::new(out).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    let lvl = classify_log_line(&line);
-                    let _ = tx_out.send(RunnerEvent::Log(stage, lvl, line.clone()));
+                while let Ok(Some(raw_line)) = lines.next_line().await {
+                    let line = strip_ansi_and_ctrl(&raw_line);
+                    if !line.trim().is_empty() {
+                        let lvl = classify_log_line(&line);
+                        let _ = tx_out.send(RunnerEvent::Log(stage, lvl, line.clone()));
+                    }
                     buf.push_str(&line);
                     buf.push('\n');
                 }
@@ -137,9 +165,12 @@ impl RunnerContext {
             let mut buf = String::new();
             if let Some(err) = stderr {
                 let mut lines = BufReader::new(err).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    let lvl = classify_log_line(&line);
-                    let _ = tx_err.send(RunnerEvent::Log(stage, lvl, line.clone()));
+                while let Ok(Some(raw_line)) = lines.next_line().await {
+                    let line = strip_ansi_and_ctrl(&raw_line);
+                    if !line.trim().is_empty() {
+                        let lvl = classify_log_line(&line);
+                        let _ = tx_err.send(RunnerEvent::Log(stage, lvl, line.clone()));
+                    }
                     buf.push_str(&line);
                     buf.push('\n');
                 }
@@ -238,39 +269,49 @@ async fn run_preflight(ctx: &mut RunnerContext) {
         }
     }
 
-    if let Ok((0, out, _)) = ctx.run_cmd(stage, "tailscale", &["status"], None).await {
-        let state = if out.to_ascii_lowercase().contains("stopped") {
-            TailscaleState::Down
+    // Check Tailscale state first; ONLY prompt if Tailscale is UP
+    ctx.step(stage, 1, StepStatus::Running, None);
+    let mut ts_is_up = false;
+    if let Ok((code, out, err)) = ctx.run_cmd(stage, "tailscale", &["status"], None).await {
+        let combined = format!("{out}\n{err}").to_ascii_lowercase();
+        if code != 0 || combined.contains("stopped") || combined.contains("not logged in") {
+            ts_is_up = false;
+            let _ = ctx.tx.send(RunnerEvent::TailscaleUpdated(TailscaleState::Down));
         } else {
-            TailscaleState::Up
-        };
-        let _ = ctx.tx.send(RunnerEvent::TailscaleUpdated(state));
+            ts_is_up = true;
+            let _ = ctx.tx.send(RunnerEvent::TailscaleUpdated(TailscaleState::Up));
+        }
     }
 
-    ctx.step(stage, 1, StepStatus::Running, Some("Awaiting [y/N]".into()));
-    let (tx_ans, rx_ans) = oneshot::channel();
-    let _ = ctx.tx.send(RunnerEvent::RequestTailscalePrompt(tx_ans));
-    let turn_off = rx_ans.await.unwrap_or(false);
-    if turn_off {
-        match ctx.run_sudo(stage, &["tailscale", "down"]).await {
-            Ok(0) => {
-                let _ = ctx.tx.send(RunnerEvent::TailscaleUpdated(TailscaleState::Down));
-                ctx.log(stage, LogLevel::Info, "Tailscale disabled for test ✓");
-                ctx.step(stage, 1, StepStatus::Done, Some("Tailscale DOWN".into()));
-            }
-            Ok(c) => {
-                ctx.log(stage, LogLevel::Warn, format!("sudo tailscale down exited {c}"));
-                ctx.step(stage, 1, StepStatus::Warn, Some("Still UP".into()));
-            }
-            Err(e) => {
-                ctx.log(stage, LogLevel::Warn, format!("Tailscale kept up: {e}"));
-                ctx.step(stage, 1, StepStatus::Warn, Some("Tailscale still up ⚠".into()));
-            }
-        }
+    if !ts_is_up {
+        ctx.log(stage, LogLevel::Info, "Tailscale is already DOWN ✓ (skipping prompt)");
+        ctx.step(stage, 1, StepStatus::Done, Some("Already DOWN".into()));
     } else {
-        let _ = ctx.tx.send(RunnerEvent::TailscaleUpdated(TailscaleState::Up));
-        ctx.log(stage, LogLevel::Warn, "Tailscale kept UP during test ⚠");
-        ctx.step(stage, 1, StepStatus::Warn, Some("Tailscale still up ⚠".into()));
+        ctx.step(stage, 1, StepStatus::Running, Some("Awaiting [y/N]".into()));
+        let (tx_ans, rx_ans) = oneshot::channel();
+        let _ = ctx.tx.send(RunnerEvent::RequestTailscalePrompt(tx_ans));
+        let turn_off = rx_ans.await.unwrap_or(false);
+        if turn_off {
+            match ctx.run_sudo(stage, &["tailscale", "down"]).await {
+                Ok(0) => {
+                    let _ = ctx.tx.send(RunnerEvent::TailscaleUpdated(TailscaleState::Down));
+                    ctx.log(stage, LogLevel::Info, "Tailscale disabled for test ✓");
+                    ctx.step(stage, 1, StepStatus::Done, Some("Tailscale DOWN".into()));
+                }
+                Ok(c) => {
+                    ctx.log(stage, LogLevel::Warn, format!("sudo tailscale down exited {c}"));
+                    ctx.step(stage, 1, StepStatus::Warn, Some("Still UP".into()));
+                }
+                Err(e) => {
+                    ctx.log(stage, LogLevel::Warn, format!("Tailscale kept up: {e}"));
+                    ctx.step(stage, 1, StepStatus::Warn, Some("Tailscale still up ⚠".into()));
+                }
+            }
+        } else {
+            let _ = ctx.tx.send(RunnerEvent::TailscaleUpdated(TailscaleState::Up));
+            ctx.log(stage, LogLevel::Warn, "Tailscale kept UP during test ⚠");
+            ctx.step(stage, 1, StepStatus::Warn, Some("Tailscale still up ⚠".into()));
+        }
     }
 
     ctx.step(stage, 2, StepStatus::Running, None);
