@@ -12,7 +12,8 @@ use std::time::Duration;
 use chrono::Local;
 use clap::Parser;
 use crossterm::event::{
-    DisableBracketedPaste, EnableBracketedPaste, Event, EventStream, KeyCode, KeyModifiers,
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event,
+    EventStream, KeyCode, KeyModifiers, MouseButton, MouseEventKind,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -32,7 +33,7 @@ use crate::runner::{run_stage, RunnerContext, RunnerEvent};
 use crate::state::{
     default_scan_dir_for, load_history_records, load_session, save_history_record, save_session,
 };
-use crate::ui::{render, ModalKind, ScreenMode, UiState};
+use crate::ui::{contains, render, ModalKind, ScreenMode, UiHitboxes, UiState};
 
 const SETUP_SCRIPT: &str = include_str!("../scripts/setup.sh");
 
@@ -56,7 +57,7 @@ struct TerminalGuard;
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
-        let _ = execute!(io::stdout(), DisableBracketedPaste);
+        let _ = execute!(io::stdout(), DisableMouseCapture, DisableBracketedPaste);
         let _ = disable_raw_mode();
         let _ = execute!(io::stdout(), LeaveAlternateScreen);
     }
@@ -121,7 +122,12 @@ async fn main() -> io::Result<()> {
 
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen, EnableBracketedPaste)?;
+    execute!(
+        stdout,
+        EnterAlternateScreen,
+        EnableBracketedPaste,
+        EnableMouseCapture
+    )?;
     let _guard = TerminalGuard;
 
     let backend = CrosstermBackend::new(stdout);
@@ -148,6 +154,7 @@ async fn main() -> io::Result<()> {
     let mut stage_running = false;
     let mut active_task: Option<JoinHandle<()>> = None;
     let mut quit_after_cleanup = false;
+    let mut hitboxes = UiHitboxes::default();
 
     let mut history_records: Vec<HistoryRecord> = load_history_records();
     let mut history_cursor: usize = 0;
@@ -193,7 +200,7 @@ async fn main() -> io::Result<()> {
                 history_records: &history_records,
                 history_cursor,
             };
-            render(f, &ui);
+            hitboxes = render(f, &ui);
         })?;
 
         tokio::select! {
@@ -275,6 +282,108 @@ async fn main() -> io::Result<()> {
                             save_path_input.push_str(clean.trim());
                         }
                     }
+                    Event::Mouse(m) => {
+                        match m.kind {
+                            MouseEventKind::ScrollUp => {
+                                if modal == ModalKind::HistoryOverlay {
+                                    history_cursor = history_cursor.saturating_sub(1);
+                                } else if show_results {
+                                    results_scroll = results_scroll.saturating_sub(2);
+                                } else if screen == ScreenMode::Dashboard {
+                                    auto_scroll = false;
+                                    let total = logs.iter().filter(|l| l.stage == viewed_stage).count();
+                                    scroll_offset = scroll_offset.min(total).saturating_sub(2);
+                                }
+                            }
+                            MouseEventKind::ScrollDown => {
+                                if modal == ModalKind::HistoryOverlay {
+                                    if history_cursor + 1 < history_records.len() {
+                                        history_cursor += 1;
+                                    }
+                                } else if show_results {
+                                    results_scroll = results_scroll.saturating_add(2);
+                                } else if screen == ScreenMode::Dashboard {
+                                    auto_scroll = false;
+                                    scroll_offset = scroll_offset.saturating_add(2);
+                                }
+                            }
+                            MouseEventKind::Down(MouseButton::Left) => {
+                                let (col, row) = (m.column, m.row);
+                                if modal == ModalKind::HistoryOverlay {
+                                    for &(idx, rect) in &hitboxes.history_rows {
+                                        if contains(Some(rect), col, row) {
+                                            if history_cursor == idx {
+                                                if let Some(rec) = history_records.get(idx).cloned() {
+                                                    if !read_only_history {
+                                                        live_backup = Some((session.clone(), logs.clone(), viewed_stage));
+                                                    }
+                                                    session = rec.session;
+                                                    logs = rec.logs;
+                                                    viewed_stage = session.current_stage;
+                                                    read_only_history = true;
+                                                    show_results = false;
+                                                    screen = ScreenMode::Dashboard;
+                                                    modal = ModalKind::None;
+                                                    auto_scroll = true;
+                                                }
+                                            } else {
+                                                history_cursor = idx;
+                                            }
+                                            break;
+                                        }
+                                    }
+                                } else if screen == ScreenMode::TargetInput {
+                                    if contains(hitboxes.target_field, col, row) {
+                                        input_focus = 0;
+                                    } else if contains(hitboxes.scan_dir_field, col, row) {
+                                        input_focus = 1;
+                                    } else if contains(hitboxes.btn_history, col, row) {
+                                        history_records = load_history_records();
+                                        history_cursor = 0;
+                                        modal = ModalKind::HistoryOverlay;
+                                    } else if contains(hitboxes.btn_quit, col, row) {
+                                        break;
+                                    } else if contains(hitboxes.btn_start, col, row) {
+                                        let trimmed = target_input.trim().to_string();
+                                        let dir_trimmed = scan_dir_input.trim().to_string();
+                                        if !trimmed.is_empty() && !dir_trimmed.is_empty() {
+                                            session = SessionState::new(trimmed, dir_trimmed);
+                                            save_path_input = format!("{}/result.md", session.scan_dir);
+                                            logs.clear();
+                                            screen = ScreenMode::Dashboard;
+                                            viewed_stage = StageId::PreFlight;
+                                            session.current_stage = StageId::PreFlight;
+                                            stage_running = true;
+                                            let _ = save_session(&session);
+                                            active_task = Some(spawn_stage(&session, StageId::PreFlight, tx.clone(), sudo_cached.clone()));
+                                        }
+                                    }
+                                } else if modal == ModalKind::None {
+                                    for &(st_id, rect) in &hitboxes.sidebar_stages {
+                                        if contains(Some(rect), col, row) {
+                                            viewed_stage = st_id;
+                                            show_results = false;
+                                            auto_scroll = true;
+                                            break;
+                                        }
+                                    }
+                                    if viewed_stage == StageId::ServerSideVerification && !read_only_history {
+                                        for &(idx, rect) in &hitboxes.verify_items {
+                                            if contains(Some(rect), col, row) {
+                                                verify_cursor = idx;
+                                                if let Some(item) = session.verification_items.get_mut(idx) {
+                                                    item.checked = !item.checked;
+                                                    let _ = save_session(&session);
+                                                }
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
                     Event::Key(key) => {
                         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('l') {
                             let _ = terminal.clear();
@@ -291,7 +400,10 @@ async fn main() -> io::Result<()> {
 
                         if modal == ModalKind::HistoryOverlay {
                             match key.code {
-                                KeyCode::Esc | KeyCode::Char('h') => {
+                                KeyCode::Esc => {
+                                    modal = ModalKind::None;
+                                }
+                                KeyCode::Char('h') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                                     modal = ModalKind::None;
                                 }
                                 KeyCode::Char('j') | KeyCode::Down => {
@@ -359,11 +471,12 @@ async fn main() -> io::Result<()> {
                                         scan_dir_input.clear();
                                     }
                                 }
-                                KeyCode::Char('h') if input_focus == 0 && target_input.is_empty() => {
+                                KeyCode::Char('h') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                                     history_records = load_history_records();
                                     history_cursor = 0;
                                     modal = ModalKind::HistoryOverlay;
                                 }
+                                KeyCode::Char('q') if key.modifiers.contains(KeyModifiers::CONTROL) => break,
                                 KeyCode::Backspace => {
                                     if input_focus == 0 {
                                         target_input.pop();
@@ -521,7 +634,6 @@ async fn main() -> io::Result<()> {
                             ModalKind::HistoryOverlay | ModalKind::None => {}
                         }
 
-                        // Full-pane Results view keybindings
                         if show_results {
                             match key.code {
                                 KeyCode::Tab | KeyCode::Char('r') | KeyCode::Esc => {
@@ -563,7 +675,6 @@ async fn main() -> io::Result<()> {
                             continue;
                         }
 
-                        // Dashboard keybindings
                         match key.code {
                             KeyCode::Char('q') => {
                                 if read_only_history {

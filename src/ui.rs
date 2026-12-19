@@ -35,6 +35,24 @@ pub enum ModalKind {
     HistoryOverlay,
 }
 
+#[derive(Default)]
+pub struct UiHitboxes {
+    pub target_field: Option<Rect>,
+    pub scan_dir_field: Option<Rect>,
+    pub btn_start: Option<Rect>,
+    pub btn_history: Option<Rect>,
+    pub btn_quit: Option<Rect>,
+    pub sidebar_stages: Vec<(StageId, Rect)>,
+    pub verify_items: Vec<(usize, Rect)>,
+    pub history_rows: Vec<(usize, Rect)>,
+    pub status_bar: Option<Rect>,
+}
+
+pub fn contains(rect: Option<Rect>, col: u16, row: u16) -> bool {
+    let Some(r) = rect else { return false };
+    col >= r.x && col < r.x + r.width && row >= r.y && row < r.y + r.height
+}
+
 pub struct UiState<'a> {
     pub screen: ScreenMode,
     pub modal: ModalKind,
@@ -59,7 +77,8 @@ pub struct UiState<'a> {
     pub history_cursor: usize,
 }
 
-pub fn render(f: &mut Frame, ui: &UiState<'_>) {
+pub fn render(f: &mut Frame, ui: &UiState<'_>) -> UiHitboxes {
+    let mut hb = UiHitboxes::default();
     let area = f.area();
     f.render_widget(Block::default().style(Style::default().bg(BG_NEAR_BLACK)), area);
 
@@ -71,11 +90,12 @@ pub fn render(f: &mut Frame, ui: &UiState<'_>) {
             ui.scan_dir_input,
             ui.input_focus,
             ui.history_records.len(),
+            &mut hb,
         );
         if ui.modal == ModalKind::HistoryOverlay {
-            render_history_overlay(f, area, ui.history_records, ui.history_cursor);
+            render_history_overlay(f, area, ui.history_records, ui.history_cursor, &mut hb);
         }
-        return;
+        return hb;
     }
 
     let status_height = if area.width < 115 { 4 } else { 3 };
@@ -90,11 +110,11 @@ pub fn render(f: &mut Frame, ui: &UiState<'_>) {
             .constraints([Constraint::Length(34), Constraint::Min(30)])
             .split(root[0]);
 
-        render_left_column(f, body[0], ui);
+        render_left_column(f, body[0], ui, &mut hb);
         if ui.show_results {
             render_results_pane(f, body[1], ui.session, ui.results_scroll, ui.save_notice);
         } else {
-            render_main_pane(f, body[1], ui);
+            render_main_pane(f, body[1], ui, &mut hb);
         }
     } else {
         let top_h = if area.height >= 24 { 5 } else { 3 };
@@ -103,14 +123,15 @@ pub fn render(f: &mut Frame, ui: &UiState<'_>) {
             .constraints([Constraint::Length(top_h), Constraint::Min(6)])
             .split(root[0]);
 
-        render_compact_header(f, body[0], ui);
+        render_compact_header(f, body[0], ui, &mut hb);
         if ui.show_results {
             render_results_pane(f, body[1], ui.session, ui.results_scroll, ui.save_notice);
         } else {
-            render_main_pane(f, body[1], ui);
+            render_main_pane(f, body[1], ui, &mut hb);
         }
     }
 
+    hb.status_bar = Some(root[1]);
     render_status_bar(f, root[1], ui, area.width < 115);
 
     match ui.modal {
@@ -139,9 +160,11 @@ pub fn render(f: &mut Frame, ui: &UiState<'_>) {
         ),
         ModalKind::SavePathPrompt => render_save_path_modal(f, area, ui.save_path_input),
         ModalKind::HistoryOverlay => {
-            render_history_overlay(f, area, ui.history_records, ui.history_cursor)
+            render_history_overlay(f, area, ui.history_records, ui.history_cursor, &mut hb)
         }
     }
+
+    hb
 }
 
 fn tail_slice(s: &str, max_chars: usize) -> String {
@@ -161,9 +184,10 @@ fn render_target_input(
     scan_dir_input: &str,
     input_focus: usize,
     history_count: usize,
+    hb: &mut UiHitboxes,
 ) {
     let w_pct = if area.width < 70 { 94 } else { 72 };
-    let popup = centered_rect(w_pct, 17, area);
+    let popup = centered_rect(w_pct, 18, area);
     f.render_widget(Clear, popup);
 
     let block = Block::default()
@@ -172,17 +196,22 @@ fn render_target_input(
         .border_style(Style::default().fg(Color::Green))
         .style(Style::default().bg(BG_NEAR_BLACK).fg(Color::White));
 
-    let max_input_w = popup.width.saturating_sub(8) as usize;
+    let inner = block.inner(popup);
+    f.render_widget(block, popup);
+
+    let max_input_w = inner.width.saturating_sub(6) as usize;
     let visible_target = tail_slice(target_input, max_input_w.max(10));
     let visible_dir = tail_slice(scan_dir_input, max_input_w.max(10));
 
     let mut lines = Vec::new();
+    let mut logo_rows = 0u16;
     if area.height >= 20 {
         for row in ASCII_LOGO {
             lines.push(Line::from(Span::styled(
                 row,
                 Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
             )));
+            logo_rows += 1;
         }
     }
     lines.push(Line::from(Span::styled(
@@ -190,6 +219,9 @@ fn render_target_input(
         Style::default().fg(Color::DarkGray),
     )));
     lines.push(Line::from(""));
+
+    let target_row_y = inner.y + logo_rows + 2;
+    hb.target_field = Some(Rect::new(inner.x, target_row_y, inner.width, 2));
 
     let t_label_col = if input_focus == 0 { Color::Cyan } else { Color::Gray };
     lines.push(Line::from(Span::styled(
@@ -206,6 +238,9 @@ fn render_target_input(
     ]));
     lines.push(Line::from(""));
 
+    let dir_row_y = target_row_y + 3;
+    hb.scan_dir_field = Some(Rect::new(inner.x, dir_row_y, inner.width, 2));
+
     let d_label_col = if input_focus == 1 { Color::Cyan } else { Color::Gray };
     lines.push(Line::from(Span::styled(
         "2. Scan Output Directory (unique per URL/run):",
@@ -220,16 +255,29 @@ fn render_target_input(
         Span::styled(if input_focus == 1 { "_" } else { "" }, Style::default().fg(Color::Cyan)),
     ]));
     lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        format!("[Enter] Next/Start   [Tab] Switch Field   [Ctrl+U] Clear   [h] History ({history_count})   [Esc] Quit"),
-        Style::default().fg(Color::DarkGray),
-    )));
 
-    let para = Paragraph::new(lines).block(block).wrap(Wrap { trim: false });
-    f.render_widget(para, popup);
+    let btn_y = dir_row_y + 3;
+    let third = (inner.width / 3).max(8);
+    hb.btn_start = Some(Rect::new(inner.x, btn_y, third, 1));
+    hb.btn_history = Some(Rect::new(inner.x + third, btn_y, third, 1));
+    hb.btn_quit = Some(Rect::new(inner.x + third * 2, btn_y, inner.width.saturating_sub(third * 2), 1));
+
+    lines.push(Line::from(vec![
+        Span::styled("[Enter] Start  ", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)),
+        Span::styled("[Tab] Switch  ", Style::default().fg(Color::DarkGray)),
+        Span::styled("[Ctrl+U] Clear  ", Style::default().fg(Color::DarkGray)),
+        Span::styled(
+            format!("[Ctrl+H] History ({history_count})  "),
+            Style::default().fg(Color::Cyan),
+        ),
+        Span::styled("[Esc] Quit", Style::default().fg(Color::Red)),
+    ]));
+
+    let para = Paragraph::new(lines).wrap(Wrap { trim: false });
+    f.render_widget(para, inner);
 }
 
-fn render_left_column(f: &mut Frame, area: Rect, ui: &UiState<'_>) {
+fn render_left_column(f: &mut Frame, area: Rect, ui: &UiState<'_>, hb: &mut UiHitboxes) {
     let show_big_logo = area.height >= 22;
     let logo_h = if show_big_logo { 7 } else { 3 };
 
@@ -265,15 +313,16 @@ fn render_left_column(f: &mut Frame, area: Rect, ui: &UiState<'_>) {
     );
     f.render_widget(logo_box, cols[0]);
 
-    render_sidebar_stages(f, cols[1], ui);
+    render_sidebar_stages(f, cols[1], ui, hb);
 }
 
-fn render_compact_header(f: &mut Frame, area: Rect, ui: &UiState<'_>) {
+fn render_compact_header(f: &mut Frame, area: Rect, ui: &UiState<'_>, hb: &mut UiHitboxes) {
     let active = ui.session.stage(ui.session.current_stage);
     let eta = format_eta(remaining_eta_secs(ui.session));
     let mode_tag = if ui.read_only_history { " [READ-ONLY]" } else { "" };
 
     let mut stage_spans: Vec<Span> = Vec::new();
+    let mut x_cursor = area.x + 1;
     for (i, st) in ui.session.stages.iter().enumerate() {
         let g = st.status.glyph(ui.spinner_frame);
         let col = if st.id == ui.viewed_stage {
@@ -281,7 +330,10 @@ fn render_compact_header(f: &mut Frame, area: Rect, ui: &UiState<'_>) {
         } else {
             status_color(st.status)
         };
-        stage_spans.push(Span::styled(format!("{}:{} ", i + 1, g), Style::default().fg(col)));
+        let label = format!("{}:{} ", i + 1, g);
+        hb.sidebar_stages.push((st.id, Rect::new(x_cursor, area.y + 2, label.len() as u16, 1)));
+        x_cursor += label.len() as u16;
+        stage_spans.push(Span::styled(label, Style::default().fg(col)));
     }
 
     let lines = vec![
@@ -305,13 +357,16 @@ fn render_compact_header(f: &mut Frame, area: Rect, ui: &UiState<'_>) {
     f.render_widget(header, area);
 }
 
-fn render_sidebar_stages(f: &mut Frame, area: Rect, ui: &UiState<'_>) {
+fn render_sidebar_stages(f: &mut Frame, area: Rect, ui: &UiState<'_>, hb: &mut UiHitboxes) {
     let items: Vec<ListItem> = ui
         .session
         .stages
         .iter()
         .enumerate()
         .map(|(idx, st)| {
+            hb.sidebar_stages
+                .push((st.id, Rect::new(area.x + 1, area.y + 1 + idx as u16, area.width.saturating_sub(2), 1)));
+
             let glyph = st.status.glyph(ui.spinner_frame);
             let color = status_color(st.status);
             let is_viewed = !ui.show_results && st.id == ui.viewed_stage;
@@ -360,7 +415,7 @@ fn render_sidebar_stages(f: &mut Frame, area: Rect, ui: &UiState<'_>) {
     f.render_widget(list, area);
 }
 
-fn render_main_pane(f: &mut Frame, area: Rect, ui: &UiState<'_>) {
+fn render_main_pane(f: &mut Frame, area: Rect, ui: &UiState<'_>, hb: &mut UiHitboxes) {
     let stage = ui.session.stage(ui.viewed_stage);
     let raw_check_h = if ui.viewed_stage == StageId::ServerSideVerification {
         (ui.session.verification_items.len() as u16) * 2 + 2
@@ -383,6 +438,9 @@ fn render_main_pane(f: &mut Frame, area: Rect, ui: &UiState<'_>) {
     if ui.viewed_stage == StageId::ServerSideVerification {
         let mut rows: Vec<ListItem> = Vec::new();
         for (i, item) in ui.session.verification_items.iter().enumerate() {
+            let row_y = chunks[0].y + 1 + (i as u16) * 2;
+            hb.verify_items.push((i, Rect::new(chunks[0].x + 1, row_y, chunks[0].width.saturating_sub(2), 2)));
+
             let mark = if item.checked { "[x]" } else { "[ ]" };
             let mark_color = if item.checked { Color::Green } else { Color::Yellow };
             let style = if i == ui.verify_cursor {
@@ -402,7 +460,7 @@ fn render_main_pane(f: &mut Frame, area: Rect, ui: &UiState<'_>) {
 
         let list = List::new(rows).block(
             Block::default()
-                .title(format!(" Server-Side Verification ([Space] toggle, [Enter] -> Cleanup){ro_tag} "))
+                .title(format!(" Server-Side Verification ([Space]/Click toggle, [Enter] -> Cleanup){ro_tag} "))
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(Color::Yellow))
                 .style(Style::default().bg(BG_NEAR_BLACK)),
@@ -531,7 +589,6 @@ fn render_results_pane(
     }
     lines.push(Line::from(""));
 
-    // Group 403 WAF blocks cleanly instead of listing thousands of identical rows
     let waf_403_count = session.ffuf_endpoints.iter().filter(|e| e.status == 403).count();
     let interesting_eps: Vec<_> = session
         .ffuf_endpoints
@@ -636,7 +693,7 @@ fn render_results_pane(
     f.render_widget(
         Paragraph::new(Line::from(Span::styled(
             format!(
-                " Save result.md to {}/result.md? [y] Yes  [p] Custom path  [j/k] Scroll  [Tab] Logs",
+                " Save result.md to {}/result.md? [y] Yes  [p] Custom path  [j/k/Wheel] Scroll  [Tab] Logs",
                 session.scan_dir
             ),
             Style::default().fg(Color::Yellow),
@@ -665,7 +722,7 @@ fn render_status_bar(f: &mut Frame, area: Rect, ui: &UiState<'_>, compact: bool)
     let action_hint = if ui.read_only_history {
         "[b/Esc] Back to Live  [Tab] Results  [1-7] Stage  [q] Quit"
     } else if ui.stage_running {
-        "[j/k] Scroll  [Tab] Results  [h] History  [1-7] Stage  [q] Stop/Quit"
+        "[j/k/Wheel] Scroll  [Tab] Results  [h] History  [1-7] Stage  [q] Stop/Quit"
     } else {
         "[Enter] Next/Cleanup  [Tab] Results  [h] History  [1-7] Stage  [q] Quit"
     };
@@ -808,6 +865,7 @@ fn render_history_overlay(
     area: Rect,
     records: &[HistoryRecord],
     cursor: usize,
+    hb: &mut UiHitboxes,
 ) {
     let w_pct = if area.width < 95 { 96 } else { 88 };
     let popup = centered_rect(w_pct, area.height.saturating_sub(4).min(24), area);
@@ -817,6 +875,9 @@ fn render_history_overlay(
         .iter()
         .enumerate()
         .map(|(i, rec)| {
+            hb.history_rows
+                .push((i, Rect::new(popup.x + 1, popup.y + 2 + i as u16, popup.width.saturating_sub(2), 1)));
+
             let s = &rec.session;
             let row_style = if i == cursor {
                 Style::default().bg(Color::Rgb(45, 45, 48)).fg(Color::White)
@@ -854,7 +915,7 @@ fn render_history_overlay(
     )
     .block(
         Block::default()
-            .title(" Scan History (Read-Only) | [j/k] Select  [Enter] Open  [Esc] Close ")
+            .title(" Scan History (Read-Only) | [j/k/Click] Select  [Enter] Open  [Esc] Close ")
             .borders(Borders::ALL)
             .border_style(Style::default().fg(Color::Green))
             .style(Style::default().bg(BG_NEAR_BLACK)),
