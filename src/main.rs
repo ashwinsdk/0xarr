@@ -6,6 +6,7 @@ mod ui;
 
 use std::io;
 use std::path::PathBuf;
+use std::process::Command as StdCommand;
 use std::time::Duration;
 
 use chrono::Local;
@@ -28,9 +29,11 @@ use crate::model::{
 };
 use crate::runner::{run_stage, RunnerContext, RunnerEvent};
 use crate::state::{
-    default_scan_dir, load_history_records, load_session, save_history_record, save_session,
+    default_scan_dir_for, load_history_records, load_session, save_history_record, save_session,
 };
 use crate::ui::{render, ModalKind, ScreenMode, UiState};
+
+const SETUP_SCRIPT: &str = include_str!("../scripts/setup.sh");
 
 #[derive(Debug, Parser)]
 #[command(name = "0xarr", about = "TUI for the Tor-routed AWS lab pentest workflow")]
@@ -42,6 +45,10 @@ struct Cli {
     /// Resume the previous ~/.0xarray/session.json run
     #[arg(long)]
     resume: bool,
+
+    /// Install all required tools and apply setup + isolation rules
+    #[arg(long)]
+    setup: bool,
 }
 
 struct TerminalGuard;
@@ -58,39 +65,56 @@ impl Drop for TerminalGuard {
 async fn main() -> io::Result<()> {
     let cli = Cli::parse();
 
-    let (mut session, mut screen, mut target_input) = if cli.resume {
+    if cli.setup {
+        let status = StdCommand::new("bash").arg("-c").arg(SETUP_SCRIPT).status()?;
+        std::process::exit(status.code().unwrap_or(0));
+    }
+
+    let run_stamp = Local::now().format("%Y%m%d-%H%M%S").to_string();
+
+    let (mut session, mut screen, mut target_input, mut scan_dir_input) = if cli.resume {
         if let Some(mut loaded) = load_session() {
             let (scheme, host) = normalize_target(&loaded.target);
             loaded.scheme = scheme;
             loaded.target = host.clone();
-            (loaded, ScreenMode::Dashboard, host)
+            let dir = loaded.scan_dir.clone();
+            (loaded, ScreenMode::Dashboard, host, dir)
         } else {
             let prefill = cli
                 .target
                 .clone()
                 .or_else(|| std::env::var("TARGET").ok())
                 .unwrap_or_default();
+            let (_, host) = normalize_target(&prefill);
+            let dir = default_scan_dir_for(&host, &run_stamp);
             (
-                SessionState::new(prefill.clone(), default_scan_dir()),
+                SessionState::new(prefill.clone(), dir.clone()),
                 ScreenMode::TargetInput,
                 prefill,
+                dir,
             )
         }
     } else if let Some(t) = cli.target {
+        let (_, host) = normalize_target(&t);
+        let dir = default_scan_dir_for(&host, &run_stamp);
         (
-            SessionState::new(t.clone(), default_scan_dir()),
+            SessionState::new(t.clone(), dir.clone()),
             ScreenMode::Dashboard,
             t,
+            dir,
         )
     } else {
         let prefill = std::env::var("TARGET")
             .ok()
             .or_else(|| load_session().map(|s| s.base_url()))
             .unwrap_or_default();
+        let (_, host) = normalize_target(&prefill);
+        let dir = default_scan_dir_for(&host, &run_stamp);
         (
-            SessionState::new(prefill.clone(), default_scan_dir()),
+            SessionState::new(prefill.clone(), dir.clone()),
             ScreenMode::TargetInput,
             prefill,
+            dir,
         )
     };
 
@@ -106,6 +130,8 @@ async fn main() -> io::Result<()> {
     let mut logs: Vec<LogEntry> = Vec::new();
     let mut viewed_stage = session.current_stage;
     let mut modal = ModalKind::None;
+    let mut input_focus: usize = 0;
+    let mut custom_dir_edited = false;
     let mut tailscale_tx: Option<oneshot::Sender<bool>> = None;
     let mut sudo_tx: Option<oneshot::Sender<Option<String>>> = None;
     let mut sudo_input = String::new();
@@ -150,6 +176,8 @@ async fn main() -> io::Result<()> {
                 auto_scroll,
                 spinner_frame,
                 target_input: &target_input,
+                scan_dir_input: &scan_dir_input,
+                input_focus,
                 sudo_input: &sudo_input,
                 save_path_input: &save_path_input,
                 results_scroll,
@@ -218,7 +246,16 @@ async fn main() -> io::Result<()> {
                     Event::Paste(pasted) => {
                         let clean: String = pasted.chars().filter(|c| !c.is_control()).collect();
                         if screen == ScreenMode::TargetInput && modal == ModalKind::None {
-                            target_input.push_str(clean.trim());
+                            if input_focus == 0 {
+                                target_input.push_str(clean.trim());
+                                if !custom_dir_edited {
+                                    let (_, host) = normalize_target(&target_input);
+                                    scan_dir_input = default_scan_dir_for(&host, &run_stamp);
+                                }
+                            } else {
+                                custom_dir_edited = true;
+                                scan_dir_input.push_str(clean.trim());
+                            }
                         } else if modal == ModalKind::SavePathPrompt {
                             save_path_input.push_str(clean.trim());
                         }
@@ -266,31 +303,71 @@ async fn main() -> io::Result<()> {
 
                         if screen == ScreenMode::TargetInput {
                             match key.code {
+                                KeyCode::Tab | KeyCode::Down | KeyCode::Up => {
+                                    input_focus = if input_focus == 0 { 1 } else { 0 };
+                                }
                                 KeyCode::Enter => {
-                                    let trimmed = target_input.trim().to_string();
-                                    if !trimmed.is_empty() {
-                                        session = SessionState::new(trimmed, default_scan_dir());
-                                        save_path_input = format!("{}/result.md", session.scan_dir);
-                                        logs.clear();
-                                        screen = ScreenMode::Dashboard;
-                                        viewed_stage = StageId::PreFlight;
-                                        session.current_stage = StageId::PreFlight;
-                                        stage_running = true;
-                                        let _ = save_session(&session);
-                                        spawn_stage(&session, StageId::PreFlight, tx.clone(), sudo_cached.clone());
+                                    if input_focus == 0 {
+                                        if !target_input.trim().is_empty() {
+                                            input_focus = 1;
+                                        }
+                                    } else {
+                                        let trimmed = target_input.trim().to_string();
+                                        let dir_trimmed = scan_dir_input.trim().to_string();
+                                        if !trimmed.is_empty() && !dir_trimmed.is_empty() {
+                                            session = SessionState::new(trimmed, dir_trimmed);
+                                            save_path_input = format!("{}/result.md", session.scan_dir);
+                                            logs.clear();
+                                            screen = ScreenMode::Dashboard;
+                                            viewed_stage = StageId::PreFlight;
+                                            session.current_stage = StageId::PreFlight;
+                                            stage_running = true;
+                                            let _ = save_session(&session);
+                                            spawn_stage(&session, StageId::PreFlight, tx.clone(), sudo_cached.clone());
+                                        }
                                     }
                                 }
                                 KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                                    target_input.clear();
+                                    if input_focus == 0 {
+                                        target_input.clear();
+                                        if !custom_dir_edited {
+                                            scan_dir_input = default_scan_dir_for("", &run_stamp);
+                                        }
+                                    } else {
+                                        custom_dir_edited = true;
+                                        scan_dir_input.clear();
+                                    }
                                 }
-                                KeyCode::Char('h') => {
+                                KeyCode::Char('h') if input_focus == 0 && target_input.is_empty() => {
                                     history_records = load_history_records();
                                     history_cursor = 0;
                                     modal = ModalKind::HistoryOverlay;
                                 }
-                                KeyCode::Backspace => { target_input.pop(); }
+                                KeyCode::Backspace => {
+                                    if input_focus == 0 {
+                                        target_input.pop();
+                                        if !custom_dir_edited {
+                                            let (_, host) = normalize_target(&target_input);
+                                            scan_dir_input = default_scan_dir_for(&host, &run_stamp);
+                                        }
+                                    } else {
+                                        custom_dir_edited = true;
+                                        scan_dir_input.pop();
+                                    }
+                                }
                                 KeyCode::Esc => break,
-                                KeyCode::Char(c) => { target_input.push(c); }
+                                KeyCode::Char(c) => {
+                                    if input_focus == 0 {
+                                        target_input.push(c);
+                                        if !custom_dir_edited {
+                                            let (_, host) = normalize_target(&target_input);
+                                            scan_dir_input = default_scan_dir_for(&host, &run_stamp);
+                                        }
+                                    } else {
+                                        custom_dir_edited = true;
+                                        scan_dir_input.push(c);
+                                    }
+                                }
                                 _ => {}
                             }
                             continue;
@@ -426,7 +503,6 @@ async fn main() -> io::Result<()> {
                             ModalKind::HistoryOverlay | ModalKind::None => {}
                         }
 
-                        // Dashboard keybindings
                         match key.code {
                             KeyCode::Char('q') => {
                                 if !read_only_history {
@@ -620,7 +696,6 @@ fn apply_runner_event(
             let _ = save_session(session);
             let _ = save_history_record(session, logs);
 
-            // Auto-advance from PreFlight -> Recon -> EndpointDiscovery -> VulnScanning -> ManualTests -> ServerSideVerification
             if matches!(
                 done_stage,
                 StageId::PreFlight

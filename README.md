@@ -5,8 +5,7 @@ Terminal UI in Rust for running authorized web security lab workflows through To
 ## Requirements
 
 - Rust 1.85+ (`cargo`)
-- Linux or macOS terminal
-- CLI tools in `PATH`: `tmux`, `proxychains4`, `curl`, `nmap`, `whatweb`, `httpx`, `ffuf`, `nuclei`, `nikto`, `sqlmap`
+- Ubuntu / Debian Linux (run `0xarr --setup` to install all required tools and rules)
 
 ## Install
 
@@ -15,6 +14,7 @@ git clone https://github.com/ashwinsdk/0xarr.git
 cd 0xarr
 cargo build --release
 cp target/release/0xarr ~/.local/bin/0xarr
+0xarr --setup
 ```
 
 ## Usage
@@ -23,6 +23,7 @@ cp target/release/0xarr ~/.local/bin/0xarr
 0xarr
 0xarr --target example.com
 0xarr --resume
+0xarr --setup
 ```
 
 ## Keybindings
@@ -31,7 +32,7 @@ cp target/release/0xarr ~/.local/bin/0xarr
 - `Enter` / `n`: Start next stage
 - `j` / `k` or `Up` / `Down`: Scroll logs or move cursor
 - `G`: Resume auto-scroll
-- `Tab` / `r`: Toggle results summary
+- `Tab` / `r`: Toggle results summary and `result.md` export
 - `h`: Open read-only scan history
 - `b` / `Esc`: Return from history view
 - `q`: Save and quit
@@ -40,7 +41,7 @@ cp target/release/0xarr ~/.local/bin/0xarr
 
 - Session state: `~/.0xarray/session.json`
 - Scan history: `~/.0xarray/history/`
-- Tool outputs: `~/scans/aws-lab/`
+- Tool outputs: `~/scans/<host>_<timestamp>/`
 
 ## License
 
