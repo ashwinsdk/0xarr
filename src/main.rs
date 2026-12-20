@@ -7,7 +7,7 @@ mod ui;
 use std::io;
 use std::path::PathBuf;
 use std::process::Command as StdCommand;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::Local;
 use clap::Parser;
@@ -29,7 +29,9 @@ use crate::model::{
     build_result_markdown, normalize_target, HistoryRecord, LogEntry, LogLevel, SessionState,
     StageId, StepStatus,
 };
-use crate::runner::{run_stage, RunnerContext, RunnerEvent};
+use crate::runner::{
+    check_tailscale_is_up, restore_tailscale_up, run_stage, RunnerContext, RunnerEvent,
+};
 use crate::state::{
     clear_all_history, default_scan_dir_for, delete_history_record, load_history_records,
     load_session, save_history_record, save_session,
@@ -237,6 +239,8 @@ async fn main() -> io::Result<()> {
     let mut show_debug_logs = false;
     let mut active_task: Option<JoinHandle<()>> = None;
     let mut quit_after_cleanup = false;
+    let mut pending_tailscale_restore = false;
+    let mut last_ctrl_c: Option<Instant> = None;
     let mut hitboxes = UiHitboxes::default();
 
     let mut history_records: Vec<HistoryRecord> = load_history_records();
@@ -346,7 +350,11 @@ async fn main() -> io::Result<()> {
                     );
                 }
                 if should_quit {
-                    break;
+                    if !check_tailscale_is_up().await {
+                        modal = ModalKind::TailscaleRestoreConfirm;
+                    } else {
+                        break;
+                    }
                 }
             }
             Some(Ok(ev)) = events.next() => {
@@ -477,7 +485,36 @@ async fn main() -> io::Result<()> {
                         }
 
                         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
-                            if screen == ScreenMode::TargetInput || read_only_history || modal == ModalKind::QuitCleanupConfirm {
+                            if last_ctrl_c.is_some_and(|t| t.elapsed() <= Duration::from_secs(1)) {
+                                let warn_msg = "Force-exiting on double Ctrl+C: Tailscale may still be DOWN -- check `tailscale status` manually.";
+                                logs.push(LogEntry {
+                                    timestamp: Local::now().format("%H:%M:%S").to_string(),
+                                    stage: session.current_stage,
+                                    level: LogLevel::Warn,
+                                    message: warn_msg.into(),
+                                });
+                                let _ = save_session(&session);
+                                eprintln!("\nWARNING: {warn_msg}");
+                                break;
+                            }
+                            last_ctrl_c = Some(Instant::now());
+
+                            if modal == ModalKind::TailscaleRestoreConfirm {
+                                // Mandatory prompt: single Ctrl+C does not bypass; press Ctrl+C twice within 1s to force-exit.
+                                continue;
+                            }
+                            if screen == ScreenMode::TargetInput || read_only_history {
+                                if !check_tailscale_is_up().await {
+                                    modal = ModalKind::TailscaleRestoreConfirm;
+                                    continue;
+                                }
+                                break;
+                            }
+                            if modal == ModalKind::QuitCleanupConfirm {
+                                if !check_tailscale_is_up().await {
+                                    modal = ModalKind::TailscaleRestoreConfirm;
+                                    continue;
+                                }
                                 break;
                             }
                             modal = ModalKind::QuitCleanupConfirm;
@@ -726,6 +763,10 @@ async fn main() -> io::Result<()> {
                                         let pw = sudo_input.clone();
                                         sudo_cached = Some(pw.clone());
                                         sudo_input.clear();
+                                        if pending_tailscale_restore {
+                                            let _ = restore_tailscale_up(Some(&pw)).await;
+                                            break;
+                                        }
                                         if let Some(reply) = sudo_tx.take() {
                                             let _ = reply.send(Some(pw));
                                         }
@@ -733,6 +774,11 @@ async fn main() -> io::Result<()> {
                                     }
                                     KeyCode::Esc => {
                                         sudo_input.clear();
+                                        if pending_tailscale_restore {
+                                            pending_tailscale_restore = false;
+                                            modal = ModalKind::TailscaleRestoreConfirm;
+                                            continue;
+                                        }
                                         if let Some(reply) = sudo_tx.take() {
                                             let _ = reply.send(None);
                                         }
@@ -786,10 +832,33 @@ async fn main() -> io::Result<()> {
                                         }
                                         let _ = save_session(&session);
                                         let _ = save_history_record(&session, &logs);
+                                        if !check_tailscale_is_up().await {
+                                            modal = ModalKind::TailscaleRestoreConfirm;
+                                            continue;
+                                        }
                                         break;
                                     }
                                     KeyCode::Esc => {
                                         modal = ModalKind::None;
+                                    }
+                                    _ => {}
+                                }
+                                continue;
+                            }
+                            ModalKind::TailscaleRestoreConfirm => {
+                                match key.code {
+                                    KeyCode::Char('y') | KeyCode::Char('Y') => {
+                                        match restore_tailscale_up(sudo_cached.as_deref()).await {
+                                            Ok(()) => break,
+                                            Err(_) => {
+                                                pending_tailscale_restore = true;
+                                                sudo_input.clear();
+                                                modal = ModalKind::SudoPrompt;
+                                            }
+                                        }
+                                    }
+                                    KeyCode::Char('n') | KeyCode::Char('N') => {
+                                        break;
                                     }
                                     _ => {}
                                 }
@@ -1048,6 +1117,10 @@ fn apply_runner_event(
         }
         RunnerEvent::TailscaleUpdated(ts) => {
             session.tailscale = ts;
+            let _ = save_session(session);
+        }
+        RunnerEvent::HideTailscaleStep => {
+            session.remove_step(StageId::PreFlight, "tailscale");
             let _ = save_session(session);
         }
         RunnerEvent::TorIpUpdated(ip) => {

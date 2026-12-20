@@ -348,7 +348,6 @@ impl SessionState {
                     step("confirm_clean", "Confirm destructive history/journal cleanup"),
                     step("history", "Clear ~/.bash_history & unset HISTFILE"),
                     step("journal", "sudo journalctl --rotate & --vacuum-time=1s"),
-                    step("ts_up", "Restore Tailscale (sudo tailscale up)"),
                 ],
             },
         ];
@@ -408,6 +407,10 @@ impl SessionState {
 
     pub fn stage(&self, id: StageId) -> &StageState {
         &self.stages[id.index()]
+    }
+
+    pub fn remove_step(&mut self, stage: StageId, step_id: &str) {
+        self.stage_mut(stage).steps.retain(|s| s.id != step_id);
     }
 }
 
@@ -533,5 +536,14 @@ mod tests {
         assert!(md.contains("# Security Scan Report"));
         assert!(md.contains("| 200 | 123 | `metrics` |"));
         assert!(md.is_ascii());
+    }
+
+    #[test]
+    fn removes_preflight_tailscale_step_cleanly() {
+        let mut s = SessionState::new("http://example.com".into(), "/tmp/scans".into());
+        assert_eq!(s.stage(StageId::PreFlight).steps.len(), 4);
+        s.remove_step(StageId::PreFlight, "tailscale");
+        assert_eq!(s.stage(StageId::PreFlight).steps.len(), 3);
+        assert!(!s.stage(StageId::PreFlight).steps.iter().any(|st| st.id == "tailscale"));
     }
 }

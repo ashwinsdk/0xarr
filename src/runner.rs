@@ -24,6 +24,7 @@ pub enum RunnerEvent {
         status: StepStatus,
     },
     TailscaleUpdated(TailscaleState),
+    HideTailscaleStep,
     TorIpUpdated(String),
     LanIsolatedUpdated(bool),
     SpaFallbackUpdated(u64),
@@ -269,25 +270,15 @@ async fn run_preflight(ctx: &mut RunnerContext) {
         }
     }
 
-    // Check Tailscale state first; ONLY prompt if Tailscale is UP
-    ctx.step(stage, 1, StepStatus::Running, None);
-    let mut ts_is_up = false;
-    if let Ok((code, out, err)) = ctx.run_cmd(stage, "tailscale", &["status"], None).await {
-        let combined = format!("{out}\n{err}").to_ascii_lowercase();
-        if code != 0 || combined.contains("stopped") || combined.contains("not logged in") {
-            ts_is_up = false;
-            let _ = ctx.tx.send(RunnerEvent::TailscaleUpdated(TailscaleState::Down));
-        } else {
-            ts_is_up = true;
-            let _ = ctx.tx.send(RunnerEvent::TailscaleUpdated(TailscaleState::Up));
-        }
-    }
+    // Check Tailscale state quietly first; ONLY show/prompt if Tailscale is UP
+    let ts_is_up = check_tailscale_is_up().await;
 
     if !ts_is_up {
-        ctx.log(stage, LogLevel::Info, "Tailscale is already DOWN ✓ (skipping prompt)");
-        ctx.step(stage, 1, StepStatus::Done, Some("Already DOWN".into()));
+        let _ = ctx.tx.send(RunnerEvent::HideTailscaleStep);
+        let _ = ctx.tx.send(RunnerEvent::TailscaleUpdated(TailscaleState::Down));
     } else {
-        ctx.step(stage, 1, StepStatus::Running, Some("Awaiting [y/N]".into()));
+        let ts_idx = 1;
+        ctx.step(stage, ts_idx, StepStatus::Running, Some("Awaiting [y/N]".into()));
         let (tx_ans, rx_ans) = oneshot::channel();
         let _ = ctx.tx.send(RunnerEvent::RequestTailscalePrompt(tx_ans));
         let turn_off = rx_ans.await.unwrap_or(false);
@@ -296,43 +287,47 @@ async fn run_preflight(ctx: &mut RunnerContext) {
                 Ok(0) => {
                     let _ = ctx.tx.send(RunnerEvent::TailscaleUpdated(TailscaleState::Down));
                     ctx.log(stage, LogLevel::Info, "Tailscale disabled for test ✓");
-                    ctx.step(stage, 1, StepStatus::Done, Some("Tailscale DOWN".into()));
+                    ctx.step(stage, ts_idx, StepStatus::Done, Some("Tailscale DOWN".into()));
                 }
                 Ok(c) => {
                     ctx.log(stage, LogLevel::Warn, format!("sudo tailscale down exited {c}"));
-                    ctx.step(stage, 1, StepStatus::Warn, Some("Still UP".into()));
+                    ctx.step(stage, ts_idx, StepStatus::Warn, Some("Still UP".into()));
                 }
                 Err(e) => {
                     ctx.log(stage, LogLevel::Warn, format!("Tailscale kept up: {e}"));
-                    ctx.step(stage, 1, StepStatus::Warn, Some("Tailscale still up ⚠".into()));
+                    ctx.step(stage, ts_idx, StepStatus::Warn, Some("Tailscale still up ⚠".into()));
                 }
             }
         } else {
             let _ = ctx.tx.send(RunnerEvent::TailscaleUpdated(TailscaleState::Up));
             ctx.log(stage, LogLevel::Warn, "Tailscale kept UP during test ⚠");
-            ctx.step(stage, 1, StepStatus::Warn, Some("Tailscale still up ⚠".into()));
+            ctx.step(stage, ts_idx, StepStatus::Warn, Some("Tailscale still up ⚠".into()));
         }
     }
 
-    ctx.step(stage, 2, StepStatus::Running, None);
+    // Use step IDs/indices safely in case the Tailscale step was removed
+    let lan_idx = if ts_is_up { 2 } else { 1 };
+    let tor_idx = if ts_is_up { 3 } else { 2 };
+
+    ctx.step(stage, lan_idx, StepStatus::Running, None);
     match ctx.run_cmd(stage, "ping", &["-c", "1", "-W", "2", "192.168.1.113"], None).await {
         Ok((0, _, _)) => {
             let _ = ctx.tx.send(RunnerEvent::LanIsolatedUpdated(false));
             ctx.log(stage, LogLevel::Warn, "LAN NOT isolated ⚠ (192.168.1.113 reachable)");
-            ctx.step(stage, 2, StepStatus::Warn, Some("LAN NOT isolated ⚠".into()));
+            ctx.step(stage, lan_idx, StepStatus::Warn, Some("LAN NOT isolated ⚠".into()));
         }
         Ok(_) => {
             let _ = ctx.tx.send(RunnerEvent::LanIsolatedUpdated(true));
             ctx.log(stage, LogLevel::Info, "LAN isolated ✓");
-            ctx.step(stage, 2, StepStatus::Done, Some("LAN isolated ✓".into()));
+            ctx.step(stage, lan_idx, StepStatus::Done, Some("LAN isolated ✓".into()));
         }
         Err(e) => {
             ctx.log(stage, LogLevel::Error, e);
-            ctx.step(stage, 2, StepStatus::Failed, None);
+            ctx.step(stage, lan_idx, StepStatus::Failed, None);
         }
     }
 
-    ctx.step(stage, 3, StepStatus::Running, None);
+    ctx.step(stage, tor_idx, StepStatus::Running, None);
     match ctx
         .run_cmd(
             stage,
@@ -346,22 +341,22 @@ async fn run_preflight(ctx: &mut RunnerContext) {
             if let Some((true, ip)) = parse_tor_check(&out) {
                 let _ = ctx.tx.send(RunnerEvent::TorIpUpdated(ip.clone()));
                 ctx.log(stage, LogLevel::Info, format!("Tor active ✓ Exit IP: {ip}"));
-                ctx.step(stage, 3, StepStatus::Done, Some(format!("Tor active ✓ ({ip})")));
+                ctx.step(stage, tor_idx, StepStatus::Done, Some(format!("Tor active ✓ ({ip})")));
                 ctx.stage_status(stage, StepStatus::Done);
             } else {
                 ctx.log(stage, LogLevel::Error, format!("Tor check failed: {out}"));
-                ctx.step(stage, 3, StepStatus::Failed, Some("Not Tor".into()));
+                ctx.step(stage, tor_idx, StepStatus::Failed, Some("Not Tor".into()));
                 ctx.stage_status(stage, StepStatus::Failed);
             }
         }
         Ok((c, _, _)) => {
             ctx.log(stage, LogLevel::Error, format!("Tor check exited {c}"));
-            ctx.step(stage, 3, StepStatus::Failed, Some(format!("exit {c}")));
+            ctx.step(stage, tor_idx, StepStatus::Failed, Some(format!("exit {c}")));
             ctx.stage_status(stage, StepStatus::Failed);
         }
         Err(e) => {
             ctx.log(stage, LogLevel::Error, e);
-            ctx.step(stage, 3, StepStatus::Failed, None);
+            ctx.step(stage, tor_idx, StepStatus::Failed, None);
             ctx.stage_status(stage, StepStatus::Failed);
         }
     }
@@ -715,21 +710,68 @@ async fn run_cleanup(ctx: &mut RunnerContext) {
         }
     }
 
-    ctx.step(stage, 3, StepStatus::Running, None);
-    match ctx.run_sudo(stage, &["tailscale", "up"]).await {
-        Ok(0) => {
-            let _ = ctx.tx.send(RunnerEvent::TailscaleUpdated(TailscaleState::Up));
-            ctx.log(stage, LogLevel::Info, "Tailscale restored ✓");
-            ctx.step(stage, 3, StepStatus::Done, Some("Tailscale UP".into()));
-        }
-        Ok(c) => ctx.step(stage, 3, StepStatus::Warn, Some(format!("exit {c}"))),
-        Err(e) => {
-            ctx.log(stage, LogLevel::Warn, e);
-            ctx.step(stage, 3, StepStatus::Warn, None);
+    ctx.stage_status(stage, StepStatus::Done);
+}
+
+pub async fn check_tailscale_is_up() -> bool {
+    let Ok(out) = Command::new("tailscale")
+        .arg("status")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .await
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+    .to_ascii_lowercase();
+    !(combined.contains("stopped") || combined.contains("not logged in"))
+}
+
+pub async fn restore_tailscale_up(sudo_password: Option<&str>) -> Result<(), String> {
+    if let Ok(st) = Command::new("sudo")
+        .args(["-n", "tailscale", "up"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await
+    {
+        if st.success() {
+            return Ok(());
         }
     }
-
-    ctx.stage_status(stage, StepStatus::Done);
+    let Some(pw) = sudo_password else {
+        return Err("sudo password required".to_string());
+    };
+    let mut child = Command::new("sudo")
+        .args(["-S", "-p", "", "tailscale", "up"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Failed to spawn sudo tailscale up: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(format!("{pw}\n").as_bytes()).await;
+        let _ = stdin.flush().await;
+    }
+    let out = child
+        .wait_with_output()
+        .await
+        .map_err(|e| format!("sudo tailscale up wait failed: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
 }
 
 fn mark_simple_step(ctx: &RunnerContext, stage: StageId, idx: usize, res: Result<i32, String>) {
