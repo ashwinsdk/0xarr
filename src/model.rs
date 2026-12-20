@@ -26,7 +26,7 @@ pub fn normalize_target(raw: &str) -> (String, String) {
     (scheme, host)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum StageId {
     PreFlight,
     Recon,
@@ -107,7 +107,7 @@ pub enum StepStatus {
 
 impl StepStatus {
     pub fn glyph(self, spinner_frame: usize) -> &'static str {
-        const SPINNER: [&str; 4] = ["●", "◐", "◓", "◑"];
+        const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠏", "⠏"];
         match self {
             StepStatus::Pending => "●",
             StepStatus::Running => SPINNER[spinner_frame % SPINNER.len()],

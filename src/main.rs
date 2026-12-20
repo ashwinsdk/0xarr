@@ -4,6 +4,7 @@ mod runner;
 mod state;
 mod ui;
 
+use std::collections::HashMap;
 use std::io;
 use std::path::PathBuf;
 use std::process::Command as StdCommand;
@@ -37,7 +38,7 @@ use crate::state::{
     load_session, save_history_record, save_session,
 };
 use crate::ui::{
-    contains, render, results_available, ModalKind, ScreenMode, UiHitboxes, UiState,
+    contains, render, results_available, ModalKind, ScreenMode, UiHitboxes, UiState, ViewTier,
 };
 
 const SETUP_SCRIPT: &str = include_str!("../scripts/setup.sh");
@@ -240,7 +241,14 @@ async fn main() -> io::Result<()> {
     let mut spinner_frame: usize = 0;
     let mut verify_cursor: usize = 0;
     let mut stage_running = false;
-    let mut show_debug_logs = false;
+    let mut view_tier = ViewTier::Visual;
+    let mut splash_frame: usize = 0;
+    let post_splash_screen = screen;
+    if screen == ScreenMode::TargetInput {
+        screen = ScreenMode::Splash;
+    }
+    let mut step_completed_frames: HashMap<(StageId, usize), usize> = HashMap::new();
+    let mut stage_completed_frames: HashMap<StageId, usize> = HashMap::new();
     let mut active_task: Option<JoinHandle<()>> = None;
     let mut quit_after_cleanup = false;
     let mut pending_tailscale_restore = false;
@@ -263,7 +271,7 @@ async fn main() -> io::Result<()> {
     }
 
     let mut events = EventStream::new();
-    let mut spinner_tick = tokio::time::interval(Duration::from_millis(120));
+    let mut spinner_tick = tokio::time::interval(Duration::from_millis(80));
     let mut sec_tick = tokio::time::interval(Duration::from_secs(1));
 
     loop {
@@ -289,7 +297,10 @@ async fn main() -> io::Result<()> {
                 save_notice: save_notice.as_deref(),
                 verify_cursor,
                 stage_running,
-                show_debug_logs,
+                view_tier,
+                splash_frame,
+                step_completed_frames: &step_completed_frames,
+                stage_completed_frames: &stage_completed_frames,
                 read_only_history,
                 history_records: &history_records,
                 history_cursor,
@@ -300,6 +311,12 @@ async fn main() -> io::Result<()> {
         tokio::select! {
             _ = spinner_tick.tick() => {
                 spinner_frame = spinner_frame.wrapping_add(1);
+                if screen == ScreenMode::Splash {
+                    splash_frame += 1;
+                    if splash_frame >= 10 {
+                        screen = post_splash_screen;
+                    }
+                }
             }
             _ = sec_tick.tick() => {
                 if screen == ScreenMode::Dashboard && !read_only_history {
@@ -329,6 +346,9 @@ async fn main() -> io::Result<()> {
                             &sudo_cached,
                             false,
                             quit_after_cleanup,
+                            spinner_frame,
+                            &mut step_completed_frames,
+                            &mut stage_completed_frames,
                         );
                     }
                 } else {
@@ -351,6 +371,9 @@ async fn main() -> io::Result<()> {
                         &sudo_cached,
                         true,
                         quit_after_cleanup,
+                        spinner_frame,
+                        &mut step_completed_frames,
+                        &mut stage_completed_frames,
                     );
                 }
                 if should_quit {
@@ -487,6 +510,12 @@ async fn main() -> io::Result<()> {
                         }
                     }
                     Event::Key(key) => {
+                        if screen == ScreenMode::Splash {
+                            screen = post_splash_screen;
+                            continue;
+                        }
+                        stage_completed_frames.retain(|_, &mut done_at| spinner_frame.saturating_sub(done_at) >= 8);
+
                         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('l') {
                             let _ = terminal.clear();
                             continue;
@@ -976,8 +1005,12 @@ async fn main() -> io::Result<()> {
                                 history_cursor = 0;
                                 modal = ModalKind::HistoryOverlay;
                             }
+                            KeyCode::Char('v') => {
+                                view_tier = view_tier.next_cycle();
+                                auto_scroll = true;
+                            }
                             KeyCode::Char('d') => {
-                                show_debug_logs = !show_debug_logs;
+                                view_tier = view_tier.toggle_debug();
                                 auto_scroll = true;
                             }
                             KeyCode::Tab | KeyCode::Char('r') => {
@@ -1002,7 +1035,10 @@ async fn main() -> io::Result<()> {
                                     save_notice: save_notice.as_deref(),
                                     verify_cursor,
                                     stage_running,
-                                    show_debug_logs,
+                                    view_tier,
+                                    splash_frame,
+                                    step_completed_frames: &step_completed_frames,
+                                    stage_completed_frames: &stage_completed_frames,
                                     read_only_history,
                                     history_records: &history_records,
                                     history_cursor,
@@ -1098,6 +1134,9 @@ fn apply_runner_event(
     sudo_cached: &Option<String>,
     is_foreground: bool,
     quit_after_cleanup: bool,
+    spinner_frame: usize,
+    step_completed_frames: &mut HashMap<(StageId, usize), usize>,
+    stage_completed_frames: &mut HashMap<StageId, usize>,
 ) -> bool {
     match ev {
         RunnerEvent::Log(st, level, msg) => {
@@ -1115,6 +1154,9 @@ fn apply_runner_event(
             status,
             detail,
         } => {
+            if status == StepStatus::Done {
+                step_completed_frames.insert((stage, step_idx), spinner_frame);
+            }
             if let Some(step) = session.stage_mut(stage).steps.get_mut(step_idx) {
                 step.status = status;
                 if detail.is_some() {
@@ -1183,6 +1225,7 @@ fn apply_runner_event(
         RunnerEvent::StageFinished(done_stage) => {
             *stage_running = false;
             *active_task = None;
+            stage_completed_frames.insert(done_stage, spinner_frame);
             let _ = save_session(session);
             let _ = save_history_record(session, logs);
 

@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -6,7 +8,7 @@ use ratatui::Frame;
 
 use crate::model::{
     HistoryRecord, LogEntry, LogLevel, SessionState, StageId, StepStatus, TailscaleState,
-    APP_VERSION,
+    APP_VERSION, NMAP_PORTS,
 };
 
 pub const BG_MAIN: Color = Color::Rgb(9, 9, 9);
@@ -32,8 +34,42 @@ const ASCII_LOGO: [&str; 6] = [
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScreenMode {
+    Splash,
     TargetInput,
     Dashboard,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewTier {
+    Visual,
+    CompactLog,
+    RawLog,
+}
+
+impl ViewTier {
+    pub fn next_cycle(self) -> Self {
+        match self {
+            ViewTier::Visual => ViewTier::CompactLog,
+            ViewTier::CompactLog => ViewTier::RawLog,
+            ViewTier::RawLog => ViewTier::Visual,
+        }
+    }
+
+    pub fn toggle_debug(self) -> Self {
+        if self == ViewTier::RawLog {
+            ViewTier::CompactLog
+        } else {
+            ViewTier::RawLog
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ViewTier::Visual => "VISUAL",
+            ViewTier::CompactLog => "COMPACT",
+            ViewTier::RawLog => "RAW",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,7 +125,10 @@ pub struct UiState<'a> {
     pub save_notice: Option<&'a str>,
     pub verify_cursor: usize,
     pub stage_running: bool,
-    pub show_debug_logs: bool,
+    pub view_tier: ViewTier,
+    pub splash_frame: usize,
+    pub step_completed_frames: &'a HashMap<(StageId, usize), usize>,
+    pub stage_completed_frames: &'a HashMap<StageId, usize>,
     pub read_only_history: bool,
     pub history_records: &'a [HistoryRecord],
     pub history_cursor: usize,
@@ -111,6 +150,11 @@ pub fn render(f: &mut Frame, ui: &UiState<'_>) -> UiHitboxes {
     let mut hb = UiHitboxes::default();
     let area = f.area();
     f.render_widget(Block::default().style(Style::default().bg(BG_MAIN)), area);
+
+    if ui.screen == ScreenMode::Splash {
+        render_splash_screen(f, area, ui.splash_frame);
+        return hb;
+    }
 
     if ui.screen == ScreenMode::TargetInput {
         render_target_input(f, area, ui, &mut hb);
@@ -254,6 +298,43 @@ fn tail_slice(s: &str, max_chars: usize) -> String {
         let skip = count.saturating_sub(max_chars.saturating_sub(3));
         format!("...{}", s.chars().skip(skip).collect::<String>())
     }
+}
+
+fn render_splash_screen(f: &mut Frame, area: Rect, splash_frame: usize) {
+    let max_cols = ASCII_LOGO[0].chars().count();
+    let reveal_cols = ((splash_frame + 1) * max_cols / 10).min(max_cols);
+
+    let mut lines = Vec::new();
+    for row in ASCII_LOGO {
+        let mut spans = Vec::new();
+        for (idx, ch) in row.chars().enumerate() {
+            let style = if idx + 2 <= reveal_cols {
+                Style::default().fg(ACCENT_GREEN).add_modifier(Modifier::BOLD)
+            } else if idx <= reveal_cols {
+                Style::default().fg(ACCENT_CYAN).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(BG_SURFACE)
+            };
+            spans.push(Span::styled(ch.to_string(), style));
+        }
+        lines.push(Line::from(spans));
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        format!("  0xarr v{APP_VERSION}  |  Tor-Routed Security Lab  (any key to skip)"),
+        Style::default().fg(FG_SECONDARY),
+    )));
+
+    let popup = centered_rect(72, 10, area);
+    f.render_widget(
+        Paragraph::new(lines).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(ACCENT_GREEN))
+                .style(Style::default().bg(BG_SURFACE)),
+        ),
+        popup,
+    );
 }
 
 fn render_input_spans<'a>(
@@ -708,9 +789,20 @@ fn render_main_pane(f: &mut Frame, area: Rect, ui: &UiState<'_>, hb: &mut UiHitb
         let step_items: Vec<ListItem> = stage
             .steps
             .iter()
-            .map(|s| {
+            .enumerate()
+            .map(|(step_idx, s)| {
                 let glyph = s.status.glyph(ui.spinner_frame);
-                let col = status_color(s.status);
+                let mut col = status_color(s.status);
+                if s.status == StepStatus::Done {
+                    if let Some(&done_at) = ui.step_completed_frames.get(&(ui.viewed_stage, step_idx)) {
+                        let age = ui.spinner_frame.saturating_sub(done_at);
+                        if age < 2 {
+                            col = FG_SECONDARY;
+                        } else if age < 4 {
+                            col = ACCENT_CYAN;
+                        }
+                    }
+                }
                 let detail = s
                     .detail
                     .as_ref()
@@ -734,7 +826,38 @@ fn render_main_pane(f: &mut Frame, area: Rect, ui: &UiState<'_>, hb: &mut UiHitb
         f.render_widget(list, chunks[0]);
     }
 
-    let (compacted, total_raw) = compact_stage_logs(ui.logs, ui.viewed_stage, ui.show_debug_logs);
+    let dbg_tag = if ui.view_tier == ViewTier::RawLog {
+        "Debug:ON"
+    } else {
+        "Debug:OFF"
+    };
+    let scroll_tag = if ui.auto_scroll {
+        "AUTO-SCROLL"
+    } else {
+        "PAUSED (G)"
+    };
+
+    if ui.view_tier == ViewTier::Visual && ui.viewed_stage != StageId::ServerSideVerification {
+        let visual_lines = build_stage_visual_lines(ui, chunks[1].width.saturating_sub(2) as usize);
+        let title = format!(
+            " Output [Tier: {} | [v] View | [d] {dbg_tag}] ",
+            ui.view_tier.label()
+        );
+        let para = Paragraph::new(visual_lines)
+            .block(
+                Block::default()
+                    .title(title)
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(ACCENT_BLUE))
+                    .style(Style::default().bg(BG_SURFACE)),
+            )
+            .wrap(Wrap { trim: false });
+        f.render_widget(para, chunks[1]);
+        return;
+    }
+
+    let include_debug = ui.view_tier == ViewTier::RawLog;
+    let (compacted, total_raw) = compact_stage_logs(ui.logs, ui.viewed_stage, include_debug);
 
     let inner_height = chunks[1].height.saturating_sub(2) as usize;
     let total = compacted.len();
@@ -771,17 +894,10 @@ fn render_main_pane(f: &mut Frame, area: Rect, ui: &UiState<'_>, hb: &mut UiHitb
         })
         .collect();
 
-    let scroll_tag = if ui.auto_scroll {
-        "AUTO-SCROLL"
-    } else {
-        "PAUSED (G to resume)"
-    };
-    let debug_tag = if ui.show_debug_logs {
-        "DEBUG:ON [d]"
-    } else {
-        "DEBUG:OFF [d]"
-    };
-    let log_title = format!(" Output ({total}/{total_raw} lines | {debug_tag}) [{scroll_tag}] ");
+    let log_title = format!(
+        " Output ({total}/{total_raw} lines) [Tier: {} | [v] View | [d] {dbg_tag}] [{scroll_tag}] ",
+        ui.view_tier.label()
+    );
 
     let log_para = Paragraph::new(visible_lines)
         .block(
@@ -794,6 +910,185 @@ fn render_main_pane(f: &mut Frame, area: Rect, ui: &UiState<'_>, hb: &mut UiHitb
         .wrap(Wrap { trim: false });
 
     f.render_widget(log_para, chunks[1]);
+}
+
+fn build_stage_visual_lines<'a>(ui: &UiState<'_>, inner_width: usize) -> Vec<Line<'a>> {
+    let stage = ui.session.stage(ui.viewed_stage);
+    let mut lines: Vec<Line<'a>> = Vec::new();
+
+    if let Some(&done_at) = ui.stage_completed_frames.get(&ui.viewed_stage) {
+        let age = ui.spinner_frame.saturating_sub(done_at);
+        let stage_log_count = ui.logs.iter().filter(|l| l.stage == ui.viewed_stage).count();
+        let summary_text = format!(
+            "  [Steps: {}/{}] + [Events: {}]  >>>  {} Complete",
+            stage.done_count(),
+            stage.total_count(),
+            stage_log_count,
+            ui.viewed_stage.title()
+        );
+        let col = if age < 3 {
+            ACCENT_BLUE
+        } else if age < 6 {
+            ACCENT_PURPLE
+        } else {
+            ACCENT_GREEN
+        };
+        lines.push(Line::from(Span::styled(
+            summary_text,
+            Style::default().fg(col).add_modifier(Modifier::BOLD),
+        )));
+        lines.push(Line::from(""));
+    }
+
+    match ui.viewed_stage {
+        StageId::Recon => {
+            // Port scan sweep derived strictly from NMAP_PORTS ("80,443")
+            let ports: Vec<&str> = NMAP_PORTS.split(',').map(str::trim).filter(|p| !p.is_empty()).collect();
+            let nmap_status = stage.steps.first().map(|s| s.status).unwrap_or(StepStatus::Pending);
+            let mut port_spans = vec![Span::styled("  Port Scan Sweep : ", Style::default().fg(FG_SECONDARY))];
+            let active_idx = if !ports.is_empty() { ui.spinner_frame % ports.len() } else { 0 };
+            for (i, port) in ports.iter().enumerate() {
+                let is_open = ui.session.recon_summary.iter().any(|l| l.contains(&format!("{port}/tcp")) && l.contains("open"));
+                let (badge, col) = if is_open {
+                    (format!("[{port}:OPEN] "), ACCENT_GREEN)
+                } else if nmap_status == StepStatus::Running && i == active_idx {
+                    (format!("[{port}:SCAN] "), ACCENT_CYAN)
+                } else if nmap_status == StepStatus::Done {
+                    (format!("[{port}:DONE] "), FG_SECONDARY)
+                } else {
+                    (format!("[{port}:WAIT] "), FG_SECONDARY)
+                };
+                port_spans.push(Span::styled(badge, Style::default().fg(col).add_modifier(Modifier::BOLD)));
+            }
+            lines.push(Line::from(port_spans));
+
+            // TLS handshake visual for ssl-checker (step 4)
+            let tls_status = stage.steps.get(4).map(|s| s.status).unwrap_or(StepStatus::Pending);
+            let tls_phase = ui.spinner_frame % 3;
+            let tls_labels = ["ClientHello", "TLS 1.x", "Cert Chain"];
+            let mut tls_spans = vec![Span::styled("  TLS Handshake   : ", Style::default().fg(FG_SECONDARY))];
+            for (i, lbl) in tls_labels.iter().enumerate() {
+                let col = match tls_status {
+                    StepStatus::Done => ACCENT_GREEN,
+                    StepStatus::Warn => ACCENT_AMBER,
+                    StepStatus::Running if i == tls_phase => ACCENT_CYAN,
+                    StepStatus::Running if i < tls_phase => ACCENT_BLUE,
+                    _ => FG_SECONDARY,
+                };
+                tls_spans.push(Span::styled(format!("[{lbl}]"), Style::default().fg(col)));
+                if i + 1 < tls_labels.len() {
+                    tls_spans.push(Span::styled(" -> ", Style::default().fg(FG_SECONDARY)));
+                }
+            }
+            lines.push(Line::from(tls_spans));
+            lines.push(Line::from(""));
+            lines.extend(render_tool_stream_rows(stage, ui));
+        }
+        StageId::EndpointDiscovery => {
+            // Block-grid for ffuf results
+            let eps = &ui.session.ffuf_endpoints;
+            let ffuf_status = stage.steps.get(1).map(|s| s.status).unwrap_or(StepStatus::Pending);
+            let cols = (inner_width.saturating_sub(4) / 2).clamp(10, 40);
+            let total_cells = eps.len().max(if ffuf_status == StepStatus::Running { cols * 3 } else { cols });
+            let max_cells = (cols * 6).min(total_cells);
+
+            lines.push(Line::from(vec![
+                Span::styled("  Endpoint Grid   : ", Style::default().fg(FG_SECONDARY)),
+                Span::styled("■ 2xx  ", Style::default().fg(ACCENT_GREEN)),
+                Span::styled("■ 3xx  ", Style::default().fg(ACCENT_AMBER)),
+                Span::styled("■ 4xx/5xx  ", Style::default().fg(ACCENT_RED)),
+                Span::styled("▪ pending", Style::default().fg(FG_SECONDARY)),
+            ]));
+
+            for row_start in (0..max_cells).step_by(cols) {
+                let mut row_spans = vec![Span::raw("  ")];
+                for idx in row_start..(row_start + cols).min(max_cells) {
+                    if let Some(ep) = eps.get(idx) {
+                        let col = if (200..300).contains(&ep.status) {
+                            ACCENT_GREEN
+                        } else if (300..400).contains(&ep.status) {
+                            ACCENT_AMBER
+                        } else {
+                            ACCENT_RED
+                        };
+                        row_spans.push(Span::styled("■ ", Style::default().fg(col)));
+                    } else if ffuf_status == StepStatus::Running && idx == (ui.spinner_frame % max_cells) {
+                        row_spans.push(Span::styled("▪ ", Style::default().fg(ACCENT_CYAN)));
+                    } else {
+                        row_spans.push(Span::styled("▪ ", Style::default().fg(FG_SECONDARY)));
+                    }
+                }
+                lines.push(Line::from(row_spans));
+            }
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "  Discovered: {} ffuf paths | {} main.js routes | SPA fallback: {} bytes",
+                    eps.len(),
+                    ui.session.main_js_routes.len(),
+                    ui.session.spa_fallback_len.map(|n| n.to_string()).unwrap_or_else(|| "?".into())
+                ),
+                Style::default().fg(ACCENT_CYAN),
+            )));
+            lines.push(Line::from(""));
+            lines.extend(render_tool_stream_rows(stage, ui));
+        }
+        _ => {
+            lines.extend(render_tool_stream_rows(stage, ui));
+        }
+    }
+
+    // Latest non-debug status cue at the bottom of Visual view
+    if let Some(last) = ui
+        .logs
+        .iter()
+        .rev()
+        .find(|l| l.stage == ui.viewed_stage && l.level != LogLevel::Debug)
+    {
+        lines.push(Line::from(""));
+        lines.push(Line::from(vec![
+            Span::styled("  Latest cue      : ", Style::default().fg(FG_SECONDARY)),
+            Span::styled(
+                tail_slice(&sanitize_for_tui(&last.message), inner_width.saturating_sub(20).max(16)),
+                Style::default().fg(ACCENT_CYAN),
+            ),
+        ]));
+    }
+
+    lines
+}
+
+fn render_tool_stream_rows<'a>(stage: &crate::model::StageState, ui: &UiState<'_>) -> Vec<Line<'a>> {
+    let mut rows = Vec::new();
+    for s in &stage.steps {
+        let bar_w = 8usize;
+        let (bar_str, bar_col) = match s.status {
+            StepStatus::Done => ("████████".to_string(), ACCENT_GREEN),
+            StepStatus::Warn => ("██████░░".to_string(), ACCENT_AMBER),
+            StepStatus::Failed => ("✗✗✗✗✗✗✗✗".to_string(), ACCENT_RED),
+            StepStatus::Skipped => ("--------".to_string(), FG_SECONDARY),
+            StepStatus::Pending => ("░░░░░░░░".to_string(), FG_SECONDARY),
+            StepStatus::Running => {
+                let pos = ui.spinner_frame % bar_w;
+                let mut buf = String::with_capacity(bar_w);
+                for i in 0..bar_w {
+                    if i == pos || i == (pos + 1) % bar_w {
+                        buf.push('▓');
+                    } else {
+                        buf.push('░');
+                    }
+                }
+                (buf, ACCENT_CYAN)
+            }
+        };
+        let detail = s.detail.as_deref().unwrap_or("");
+        rows.push(Line::from(vec![
+            Span::styled(format!("  {} ", s.status.glyph(ui.spinner_frame)), Style::default().fg(bar_col)),
+            Span::styled(format!("[{bar_str}] "), Style::default().fg(bar_col)),
+            Span::styled(format!("{:<24} ", tail_slice(&s.id, 24)), Style::default().fg(FG_PRIMARY)),
+            Span::styled(detail.to_string(), Style::default().fg(FG_SECONDARY)),
+        ]));
+    }
+    rows
 }
 
 fn render_results_pane(
@@ -965,18 +1260,18 @@ fn render_status_bar(f: &mut Frame, area: Rect, ui: &UiState<'_>, compact: bool)
     let secs = ui.session.elapsed_secs % 60;
     let eta = format_eta(remaining_eta_secs(ui.session));
     let can_results = results_available(ui);
-    let dbg_hint = if ui.show_debug_logs { "[d] Hide Debug" } else { "[d] Show Debug" };
+    let dbg_hint = if ui.view_tier == ViewTier::RawLog { "[d] Debug:ON" } else { "[d] Debug:OFF" };
 
     let action_hint: String = if ui.read_only_history {
         if ui.show_results {
             "[b/Esc] Back to Live  [Tab] Logs  [y] Save  [q] Quit".into()
         } else {
-            format!("[b/Esc] Back to Live  [Tab] Results  {dbg_hint}  [1-5] Stage  [q] Quit")
+            format!("[b/Esc] Back to Live  [Tab] Results  [v] View  {dbg_hint}  [1-5] Stage  [q] Quit")
         }
     } else if ui.show_results {
         "[Tab/Esc] Stage Logs  [y] Save result.md  [p] Save As  [j/k] Scroll  [q] Quit".into()
     } else if ui.stage_running {
-        format!("[j/k/Wheel] Scroll  {dbg_hint}  [1-5] Stage  [h] History  [q] Stop/Quit")
+        format!("[v] View  {dbg_hint}  [j/k/Wheel] Scroll  [1-5] Stage  [h] History  [q] Stop/Quit")
     } else if ui.viewed_stage == StageId::ServerSideVerification {
         if can_results {
             "[Space] Toggle  [Enter] Cleanup  [Tab] Results  [h] History  [q] Quit".into()
@@ -984,9 +1279,9 @@ fn render_status_bar(f: &mut Frame, area: Rect, ui: &UiState<'_>, compact: bool)
             "[Space] Toggle  [Enter] Cleanup  [h] History  [q] Quit".into()
         }
     } else if can_results {
-        format!("[Tab] Results  {dbg_hint}  [h] History  [1-5] Stage  [q] Cleanup/Quit")
+        format!("[Tab] Results  [v] View  {dbg_hint}  [h] History  [1-5] Stage  [q] Cleanup/Quit")
     } else {
-        format!("[j/k/Wheel] Scroll  {dbg_hint}  [h] History  [1-5] Stage  [q] Cleanup/Quit")
+        format!("[v] View  {dbg_hint}  [j/k/Wheel] Scroll  [h] History  [1-5] Stage  [q] Cleanup/Quit")
     };
 
     let info_line = Line::from(vec![
@@ -1293,5 +1588,16 @@ mod tests {
 
         let (shown_dbg, _) = compact_stage_logs(&logs, StageId::EndpointDiscovery, true);
         assert_eq!(shown_dbg.len(), 3);
+    }
+
+    #[test]
+    fn view_tier_cycle_and_debug_toggle_behave_definitively() {
+        assert_eq!(ViewTier::Visual.next_cycle(), ViewTier::CompactLog);
+        assert_eq!(ViewTier::CompactLog.next_cycle(), ViewTier::RawLog);
+        assert_eq!(ViewTier::RawLog.next_cycle(), ViewTier::Visual);
+
+        assert_eq!(ViewTier::Visual.toggle_debug(), ViewTier::RawLog);
+        assert_eq!(ViewTier::CompactLog.toggle_debug(), ViewTier::RawLog);
+        assert_eq!(ViewTier::RawLog.toggle_debug(), ViewTier::CompactLog);
     }
 }
