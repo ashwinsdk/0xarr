@@ -56,6 +56,14 @@ struct Cli {
     /// Install all required tools and apply setup + isolation rules
     #[arg(long)]
     setup: bool,
+
+    /// Enable aggressive burst/load tests (api-attack-simulator, ratelimit-tester)
+    #[arg(long)]
+    aggressive_tests: bool,
+
+    /// Enable deeper CORS exploitability testing (cors-project)
+    #[arg(long)]
+    deep_cors: bool,
 }
 
 struct TerminalGuard;
@@ -160,6 +168,8 @@ async fn main() -> io::Result<()> {
             let (scheme, host) = normalize_target(&loaded.target);
             loaded.scheme = scheme;
             loaded.target = host.clone();
+            loaded.aggressive_tests |= cli.aggressive_tests;
+            loaded.deep_cors |= cli.deep_cors;
             let dir = loaded.scan_dir.clone();
             (loaded, ScreenMode::Dashboard, host, dir)
         } else {
@@ -170,22 +180,18 @@ async fn main() -> io::Result<()> {
                 .unwrap_or_default();
             let (_, host) = normalize_target(&prefill);
             let dir = default_scan_dir_for(&host, &run_stamp);
-            (
-                SessionState::new(prefill.clone(), dir.clone()),
-                ScreenMode::TargetInput,
-                prefill,
-                dir,
-            )
+            let mut s = SessionState::new(prefill.clone(), dir.clone());
+            s.aggressive_tests = cli.aggressive_tests;
+            s.deep_cors = cli.deep_cors;
+            (s, ScreenMode::TargetInput, prefill, dir)
         }
     } else if let Some(t) = cli.target {
         let (_, host) = normalize_target(&t);
         let dir = default_scan_dir_for(&host, &run_stamp);
-        (
-            SessionState::new(t.clone(), dir.clone()),
-            ScreenMode::Dashboard,
-            t,
-            dir,
-        )
+        let mut s = SessionState::new(t.clone(), dir.clone());
+        s.aggressive_tests = cli.aggressive_tests;
+        s.deep_cors = cli.deep_cors;
+        (s, ScreenMode::Dashboard, t, dir)
     } else {
         let prefill = std::env::var("TARGET")
             .ok()
@@ -193,12 +199,10 @@ async fn main() -> io::Result<()> {
             .unwrap_or_default();
         let (_, host) = normalize_target(&prefill);
         let dir = default_scan_dir_for(&host, &run_stamp);
-        (
-            SessionState::new(prefill.clone(), dir.clone()),
-            ScreenMode::TargetInput,
-            prefill,
-            dir,
-        )
+        let mut s = SessionState::new(prefill.clone(), dir.clone());
+        s.aggressive_tests = cli.aggressive_tests;
+        s.deep_cors = cli.deep_cors;
+        (s, ScreenMode::TargetInput, prefill, dir)
     };
 
     enable_raw_mode()?;
@@ -441,7 +445,11 @@ async fn main() -> io::Result<()> {
                                         let trimmed = target_field.value.trim().to_string();
                                         let dir_trimmed = scan_dir_field.value.trim().to_string();
                                         if !trimmed.is_empty() && !dir_trimmed.is_empty() {
+                                            let agg = session.aggressive_tests;
+                                            let dcors = session.deep_cors;
                                             session = SessionState::new(trimmed, dir_trimmed);
+                                            session.aggressive_tests = agg;
+                                            session.deep_cors = dcors;
                                             save_path_input = format!("{}/result.md", session.scan_dir);
                                             logs.clear();
                                             screen = ScreenMode::Dashboard;
@@ -627,7 +635,11 @@ async fn main() -> io::Result<()> {
                                         let trimmed = target_field.value.trim().to_string();
                                         let dir_trimmed = scan_dir_field.value.trim().to_string();
                                         if !trimmed.is_empty() && !dir_trimmed.is_empty() {
+                                            let agg = session.aggressive_tests;
+                                            let dcors = session.deep_cors;
                                             session = SessionState::new(trimmed, dir_trimmed);
+                                            session.aggressive_tests = agg;
+                                            session.deep_cors = dcors;
                                             save_path_input = format!("{}/result.md", session.scan_dir);
                                             logs.clear();
                                             screen = ScreenMode::Dashboard;
@@ -1220,6 +1232,9 @@ fn spawn_stage(
         scan_dir: session.scan_dir.clone(),
         tx,
         sudo_password,
+        recon_summary: session.recon_summary.clone(),
+        aggressive_tests: session.aggressive_tests,
+        deep_cors: session.deep_cors,
     };
     tokio::spawn(async move {
         run_stage(ctx, stage).await;

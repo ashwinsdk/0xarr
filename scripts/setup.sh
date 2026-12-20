@@ -26,6 +26,37 @@ go install -v github.com/projectdiscovery/httpx/cmd/httpx@latest
 go install -v github.com/projectdiscovery/subfinder/v2/cmd/subfinder@latest
 nuclei -update-templates || true
 
+echo "[3.5/7] Installing integrated Python security tools..."
+TOOLS_DIR="$HOME/.local/share/0xarr-tools"
+mkdir -p "$TOOLS_DIR" "$HOME/.local/bin"
+pipx install --force python-ssl-checker || true
+pipx install --force shcheck || true
+pipx install --force xsrfprobe || true
+pipx install --force paramspider || true
+for repo in \
+  "https://github.com/MrpasswordTz/WAFHUNTER.git|WAFHUNTER" \
+  "https://github.com/swisskyrepo/SSRFmap.git|SSRFmap" \
+  "https://github.com/vladko312/sstimap.git|SSTImap" \
+  "https://github.com/kabiri-labs/rcekit.git|rcekit" \
+  "https://github.com/nemesida-waf/waf-bypass.git|waf-bypass" \
+  "https://github.com/l0lsec/smuggler.git|smuggler" \
+  "https://github.com/regaan/sqlmap-tamper-collection.git|sqlmap-tamper-collection" \
+  "https://github.com/arrester/EndAbyss.git|EndAbyss" \
+  "https://github.com/phase3dev/advanced-sitemap-parser.git|advanced-sitemap-parser" \
+  "https://github.com/moloch54/CMScan.git|CMScan" \
+  "https://github.com/V3kt0r39/creepytrix.git|creepytrix" \
+  "https://github.com/Simpuar/gitlab-cve-scanner.git|gitlab-cve-scanner" \
+  "https://github.com/liamromanis101/cors-project.git|cors-project" \
+  "https://github.com/Alfasentinel/api-attack-simulator.git|api-attack-simulator" \
+  "https://github.com/sergenbiltekin/ratelimit-tester.git|ratelimit-tester"
+do
+  url="${repo%%|*}"
+  name="${repo#*|}"
+  if [ ! -d "$TOOLS_DIR/$name" ]; then
+    git clone --depth 1 "$url" "$TOOLS_DIR/$name" || true
+  fi
+done
+
 echo "[4/7] Downloading SecLists wordlists..."
 mkdir -p "$HOME/wordlists"
 if [ ! -d "$HOME/wordlists/SecLists" ]; then

@@ -4,6 +4,14 @@ use chrono::Local;
 use serde::{Deserialize, Serialize};
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const NMAP_PORTS: &str = "80,443";
+
+pub fn has_fingerprint(summary: &[String], needle: &str) -> bool {
+    let target = needle.to_ascii_lowercase();
+    summary
+        .iter()
+        .any(|line| line.to_ascii_lowercase().contains(&target))
+}
 
 pub fn normalize_target(raw: &str) -> (String, String) {
     let trimmed = raw.trim();
@@ -262,6 +270,10 @@ pub struct SessionState {
     pub manual_findings: Vec<String>,
     pub verification_items: Vec<VerificationItem>,
     pub elapsed_secs: u64,
+    #[serde(default)]
+    pub aggressive_tests: bool,
+    #[serde(default)]
+    pub deep_cors: bool,
 }
 
 fn default_run_id() -> String {
@@ -305,6 +317,9 @@ impl SessionState {
                     step("nmap", "nmap -sT -Pn -n -p 80,443 (proxychains4)"),
                     step("whatweb", "whatweb fingerprint (proxychains4)"),
                     step("httpx", "httpx tech-detect (socks5://127.0.0.1:9050)"),
+                    step("shcheck", "shcheck security headers (proxychains4)"),
+                    step("ssl_checker", "ssl-checker TLS 1.0-1.3 & certs (socks5)"),
+                    step("wafhunter", "WAFHUNTER WAF fingerprint (proxychains4)"),
                 ],
             },
             StageState {
@@ -314,6 +329,9 @@ impl SessionState {
                     step("spa_len", "Measure SPA fallback size"),
                     step("ffuf", "ffuf content discovery (-x socks5 -fs)"),
                     step("main_js", "Extract /api/ & /rest/ routes from main.js"),
+                    step("paramspider", "ParamSpider archived URLs (proxychains4)"),
+                    step("endabyss", "EndAbyss endpoint/param crawl (proxychains4)"),
+                    step("sitemap_parser", "advanced-sitemap-parser XML URLs (proxychains4)"),
                 ],
             },
             StageState {
@@ -322,6 +340,9 @@ impl SessionState {
                 steps: vec![
                     step("nuclei", "nuclei (-proxy socks5 -rl 15 -jsonl)"),
                     step("nikto", "nikto (proxychains4 -timeout 5 -maxtime 120s)"),
+                    step("cmscan", "CMScan (conditional: WordPress detected)"),
+                    step("creepytrix", "creepytrix (conditional: Bitrix detected)"),
+                    step("gitlab_cve", "gitlab-cve-scanner (conditional: GitLab detected)"),
                 ],
             },
             StageState {
@@ -330,8 +351,17 @@ impl SessionState {
                 steps: vec![
                     step("endpoints", "Probe /rest/admin/application-version, /metrics, /robots.txt"),
                     step("sqli_waf", "SQLi WAF 403 probe (/rest/products/search)"),
-                    step("sqlmap", "sqlmap --tor --tor-type=SOCKS5 --batch"),
+                    step("sqlmap", "sqlmap --tor --tor-type=SOCKS5 --batch (+tampers)"),
                     step("cors", "CORS Origin reflection check (/rest/user/whoami)"),
+                    step("cors_project", "cors-project deep CORS check (--deep-cors)"),
+                    step("ssrfmap", "SSRFmap SSRF fuzzer (proxychains4)"),
+                    step("sstimap", "SSTImap SSTI check (predetermined non-interactive)"),
+                    step("xsrfprobe", "XSRFProbe CSRF audit (proxychains4)"),
+                    step("rcekit", "rcekit RCE evidence probe (proxychains4)"),
+                    step("waf_bypass", "waf-bypass WAF FP/FN suite (proxychains4)"),
+                    step("smuggler", "smuggler HTTP request smuggling (proxychains4)"),
+                    step("api_attack_sim", "api-attack-simulator (--aggressive-tests)"),
+                    step("ratelimit_tester", "ratelimit-tester (--aggressive-tests)"),
                 ],
             },
             StageState {
@@ -394,6 +424,8 @@ impl SessionState {
             manual_findings: Vec::new(),
             verification_items,
             elapsed_secs: 0,
+            aggressive_tests: false,
+            deep_cors: false,
         }
     }
 
@@ -545,5 +577,16 @@ mod tests {
         s.remove_step(StageId::PreFlight, "tailscale");
         assert_eq!(s.stage(StageId::PreFlight).steps.len(), 3);
         assert!(!s.stage(StageId::PreFlight).steps.iter().any(|st| st.id == "tailscale"));
+    }
+
+    #[test]
+    fn matches_cms_fingerprints_case_insensitively() {
+        let summary = vec![
+            "whatweb: http://t [Apache][WordPress 6.5]".to_string(),
+            "httpx: http://t [200]".to_string(),
+        ];
+        assert!(has_fingerprint(&summary, "wordpress"));
+        assert!(!has_fingerprint(&summary, "bitrix"));
+        assert!(!has_fingerprint(&summary, "gitlab"));
     }
 }

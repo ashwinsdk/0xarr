@@ -6,7 +6,8 @@ use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::model::{
-    classify_log_line, FfufEndpoint, LogLevel, NucleiFinding, StageId, StepStatus, TailscaleState,
+    classify_log_line, has_fingerprint, FfufEndpoint, LogLevel, NucleiFinding, StageId,
+    StepStatus, TailscaleState, NMAP_PORTS,
 };
 use crate::parser::{extract_api_routes, parse_ffuf_json, parse_nuclei_jsonl, parse_tor_check};
 
@@ -44,6 +45,9 @@ pub struct RunnerContext {
     pub scan_dir: String,
     pub tx: mpsc::UnboundedSender<RunnerEvent>,
     pub sudo_password: Option<String>,
+    pub recon_summary: Vec<String>,
+    pub aggressive_tests: bool,
+    pub deep_cors: bool,
 }
 
 fn strip_ansi_and_ctrl(input: &str) -> String {
@@ -376,7 +380,7 @@ async fn run_recon(ctx: &RunnerContext) {
         .run_cmd(
             stage,
             "proxychains4",
-            &["nmap", "-sT", "-Pn", "-n", "-p", "80,443", "-oN", &nmap_out, host_only],
+            &["nmap", "-sT", "-Pn", "-n", "-p", NMAP_PORTS, "-oN", &nmap_out, host_only],
             None,
         )
         .await;
@@ -443,6 +447,10 @@ async fn run_recon(ctx: &RunnerContext) {
         }
     }
     mark_simple_step(ctx, stage, 2, r3.map(|(c, _, _)| c));
+
+    run_optional_tool(ctx, stage, 3, "proxychains4", &["shcheck.py", "-d", &url], &mut summary, "shcheck").await;
+    run_optional_tool(ctx, stage, 4, "ssl-checker", &["-H", host_only, "-s", "127.0.0.1:9050", "-p", "-S"], &mut summary, "ssl-checker").await;
+    run_optional_tool(ctx, stage, 5, "proxychains4", &["wafhunter", "-u", &url], &mut summary, "wafhunter").await;
 
     let _ = ctx.tx.send(RunnerEvent::ReconSummary(summary));
     ctx.stage_status(stage, StepStatus::Done);
@@ -531,6 +539,12 @@ async fn run_endpoint_discovery(ctx: &RunnerContext) {
         ctx.step(stage, 2, StepStatus::Failed, None);
     }
 
+    let host_only = ctx.target.split(':').next().unwrap_or(&ctx.target);
+    let mut ep_notes = Vec::new();
+    run_optional_tool(ctx, stage, 3, "proxychains4", &["paramspider", "-d", host_only], &mut ep_notes, "paramspider").await;
+    run_optional_tool(ctx, stage, 4, "proxychains4", &["endabyss", "-u", &url], &mut ep_notes, "endabyss").await;
+    run_optional_tool(ctx, stage, 5, "proxychains4", &["advanced-sitemap-parser", "-u", &url], &mut ep_notes, "sitemap").await;
+
     ctx.stage_status(stage, StepStatus::Done);
 }
 
@@ -582,6 +596,23 @@ async fn run_vuln_scanning(ctx: &RunnerContext) {
         )
         .await;
     mark_simple_step(ctx, stage, 1, r2.map(|(c, _, _)| c));
+
+    let mut cms_notes = Vec::new();
+    if has_fingerprint(&ctx.recon_summary, "wordpress") {
+        run_optional_tool(ctx, stage, 2, "proxychains4", &["cmscan", "-u", &url], &mut cms_notes, "cmscan").await;
+    } else {
+        ctx.step(stage, 2, StepStatus::Skipped, Some("No WordPress".into()));
+    }
+    if has_fingerprint(&ctx.recon_summary, "bitrix") {
+        run_optional_tool(ctx, stage, 3, "proxychains4", &["creepytrix", "-u", &url], &mut cms_notes, "creepytrix").await;
+    } else {
+        ctx.step(stage, 3, StepStatus::Skipped, Some("No Bitrix".into()));
+    }
+    if has_fingerprint(&ctx.recon_summary, "gitlab") {
+        run_optional_tool(ctx, stage, 4, "proxychains4", &["gitlab-cve-scanner", "-u", &url], &mut cms_notes, "gitlab-cve").await;
+    } else {
+        ctx.step(stage, 4, StepStatus::Skipped, Some("No GitLab".into()));
+    }
 
     ctx.stage_status(stage, StepStatus::Done);
 }
@@ -646,14 +677,22 @@ async fn run_manual_tests(ctx: &RunnerContext) {
 
     ctx.step(stage, 2, StepStatus::Running, None);
     let sqlmap_url = format!("{url}/rest/products/search?q=apple");
-    let r3 = ctx
-        .run_cmd(
-            stage,
-            "sqlmap",
-            &["--tor", "--tor-type=SOCKS5", "--check-tor", "-u", &sqlmap_url, "--batch", "--level=1", "--risk=1"],
-            None,
-        )
-        .await;
+    let mut sqlmap_args = vec![
+        "--tor",
+        "--tor-type=SOCKS5",
+        "--check-tor",
+        "-u",
+        &sqlmap_url,
+        "--batch",
+        "--level=1",
+        "--risk=1",
+    ];
+    let tamper_arg = find_sqlmap_tampers();
+    if let Some(ref tampers) = tamper_arg {
+        sqlmap_args.push("--tamper");
+        sqlmap_args.push(tampers);
+    }
+    let r3 = ctx.run_cmd(stage, "sqlmap", &sqlmap_args, None).await;
     if let Ok((0, ref out, _)) = r3 {
         if out.to_ascii_lowercase().contains("injectable") {
             manual_notes.push("sqlmap: parameter reported as injectable".into());
@@ -679,6 +718,28 @@ async fn run_manual_tests(ctx: &RunnerContext) {
         }
     }
     mark_simple_step(ctx, stage, 3, r4.map(|(c, _, _)| c));
+
+    if ctx.deep_cors {
+        run_optional_tool(ctx, stage, 4, "proxychains4", &["cors-project", "-u", &cors_url], &mut manual_notes, "cors-project").await;
+    } else {
+        ctx.step(stage, 4, StepStatus::Skipped, Some("Needs --deep-cors".into()));
+    }
+
+    run_optional_tool(ctx, stage, 5, "proxychains4", &["ssrfmap", "-r", &url], &mut manual_notes, "ssrfmap").await;
+    // SSTImap runs in predetermined non-interactive mode by default (explicitly omitting `-i` interactive flag).
+    run_optional_tool(ctx, stage, 6, "proxychains4", &["sstimap", "-u", &url], &mut manual_notes, "sstimap").await;
+    run_optional_tool(ctx, stage, 7, "proxychains4", &["xsrfprobe", "-u", &url, "--crawl"], &mut manual_notes, "xsrfprobe").await;
+    run_optional_tool(ctx, stage, 8, "proxychains4", &["rcekit", "-u", &url], &mut manual_notes, "rcekit").await;
+    run_optional_tool(ctx, stage, 9, "waf-bypass", &["--host", &url, "--proxy", "socks5://127.0.0.1:9050"], &mut manual_notes, "waf-bypass").await;
+    run_optional_tool(ctx, stage, 10, "proxychains4", &["smuggler", "-u", &url], &mut manual_notes, "smuggler").await;
+
+    if ctx.aggressive_tests {
+        run_optional_tool(ctx, stage, 11, "proxychains4", &["api-attack-simulator", "-u", &url], &mut manual_notes, "api-attack-sim").await;
+        run_optional_tool(ctx, stage, 12, "proxychains4", &["ratelimit-tester", "-u", &url], &mut manual_notes, "ratelimit-tester").await;
+    } else {
+        ctx.step(stage, 11, StepStatus::Skipped, Some("Needs --aggressive-tests".into()));
+        ctx.step(stage, 12, StepStatus::Skipped, Some("Needs --aggressive-tests".into()));
+    }
 
     let _ = ctx.tx.send(RunnerEvent::ManualFindings(manual_notes));
     ctx.stage_status(stage, StepStatus::Done);
@@ -785,6 +846,57 @@ fn mark_simple_step(ctx: &RunnerContext, stage: StageId, idx: usize, res: Result
             ctx.log(stage, LogLevel::Error, e);
             ctx.step(stage, idx, StepStatus::Failed, Some("not found".into()));
         }
+    }
+}
+
+async fn run_optional_tool(
+    ctx: &RunnerContext,
+    stage: StageId,
+    step_idx: usize,
+    program: &str,
+    args: &[&str],
+    notes: &mut Vec<String>,
+    label: &str,
+) {
+    ctx.step(stage, step_idx, StepStatus::Running, None);
+    match ctx.run_cmd(stage, program, args, None).await {
+        Ok((0, out, _)) => {
+            if let Some(first) = out.lines().find(|l| !l.trim().is_empty()) {
+                notes.push(format!("{label}: {}", first.trim()));
+            }
+            ctx.step(stage, step_idx, StepStatus::Done, None);
+        }
+        Ok((c, _, _)) => {
+            ctx.log(stage, LogLevel::Warn, format!("{label} exited with code {c}"));
+            ctx.step(stage, step_idx, StepStatus::Warn, Some(format!("exit {c}")));
+        }
+        Err(e) => {
+            ctx.log(stage, LogLevel::Warn, format!("{label} unavailable: {e}"));
+            ctx.step(stage, step_idx, StepStatus::Skipped, Some("not installed".into()));
+        }
+    }
+}
+
+fn find_sqlmap_tampers() -> Option<String> {
+    let home = dirs::home_dir()?;
+    let dir = home.join(".local/share/0xarr-tools/sqlmap-tamper-collection");
+    if !dir.is_dir() {
+        return None;
+    }
+    let mut scripts = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|e| e.to_str()) == Some("py") {
+                scripts.push(p.to_string_lossy().to_string());
+            }
+        }
+    }
+    if scripts.is_empty() {
+        None
+    } else {
+        scripts.sort();
+        Some(scripts.join(","))
     }
 }
 
