@@ -33,11 +33,13 @@ pipx install --force python-ssl-checker || true
 pipx install --force shcheck || true
 pipx install --force xsrfprobe || true
 pipx install --force paramspider || true
+pipx install --force waymap || true
 for repo in \
   "https://github.com/MrpasswordTz/WAFHUNTER.git|WAFHUNTER" \
   "https://github.com/swisskyrepo/SSRFmap.git|SSRFmap" \
   "https://github.com/vladko312/sstimap.git|SSTImap" \
   "https://github.com/kabiri-labs/rcekit.git|rcekit" \
+  "https://github.com/commixproject/commix.git|commix" \
   "https://github.com/nemesida-waf/waf-bypass.git|waf-bypass" \
   "https://github.com/l0lsec/smuggler.git|smuggler" \
   "https://github.com/regaan/sqlmap-tamper-collection.git|sqlmap-tamper-collection" \

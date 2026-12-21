@@ -13,6 +13,37 @@ pub fn has_fingerprint(summary: &[String], needle: &str) -> bool {
         .any(|line| line.to_ascii_lowercase().contains(&target))
 }
 
+pub fn has_finding_signal(
+    nuclei: &[NucleiFinding],
+    recon: &[String],
+    routes: &[String],
+    endpoints: &[FfufEndpoint],
+    keywords: &[&str],
+) -> bool {
+    let mut haystack = String::new();
+    for nf in nuclei {
+        haystack.push_str(&nf.template_id);
+        haystack.push(' ');
+        haystack.push_str(&nf.name);
+        haystack.push(' ');
+        haystack.push_str(&nf.matched_at);
+        haystack.push('\n');
+    }
+    for r in recon {
+        haystack.push_str(r);
+        haystack.push('\n');
+    }
+    for rt in routes {
+        haystack.push_str(rt);
+        haystack.push('\n');
+    }
+    for ep in endpoints {
+        haystack.push_str(&format!("{} {}\n", ep.status, ep.path));
+    }
+    let lower = haystack.to_ascii_lowercase();
+    keywords.iter().any(|kw| lower.contains(&kw.to_ascii_lowercase()))
+}
+
 pub fn normalize_target(raw: &str) -> (String, String) {
     let trimmed = raw.trim();
     let (scheme, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
@@ -265,7 +296,11 @@ pub struct SessionState {
     pub recon_summary: Vec<String>,
     pub ffuf_endpoints: Vec<FfufEndpoint>,
     pub main_js_routes: Vec<String>,
+    #[serde(default)]
+    pub endpoint_notes: Vec<String>,
     pub nuclei_findings: Vec<NucleiFinding>,
+    #[serde(default)]
+    pub vuln_notes: Vec<String>,
     #[serde(default)]
     pub manual_findings: Vec<String>,
     pub verification_items: Vec<VerificationItem>,
@@ -357,9 +392,11 @@ impl SessionState {
                     step("ssrfmap", "SSRFmap SSRF fuzzer (proxychains4)"),
                     step("sstimap", "SSTImap SSTI check (predetermined non-interactive)"),
                     step("xsrfprobe", "XSRFProbe CSRF audit (proxychains4)"),
-                    step("rcekit", "rcekit RCE evidence probe (proxychains4)"),
-                    step("waf_bypass", "waf-bypass WAF FP/FN suite (proxychains4)"),
-                    step("smuggler", "smuggler HTTP request smuggling (proxychains4)"),
+                    step("rcekit", "rcekit RCE evidence probe (finding-driven)"),
+                    step("commix", "commix OS command injection (--batch --tor)"),
+                    step("waymap", "waymap LFI/traversal/redirect check"),
+                    step("waf_bypass", "waf-bypass WAF FP/FN suite (finding-driven)"),
+                    step("smuggler", "smuggler HTTP request smuggling (finding-driven)"),
                     step("api_attack_sim", "api-attack-simulator (--aggressive-tests)"),
                     step("ratelimit_tester", "ratelimit-tester (--aggressive-tests)"),
                 ],
@@ -420,7 +457,9 @@ impl SessionState {
             recon_summary: Vec::new(),
             ffuf_endpoints: Vec::new(),
             main_js_routes: Vec::new(),
+            endpoint_notes: Vec::new(),
             nuclei_findings: Vec::new(),
+            vuln_notes: Vec::new(),
             manual_findings: Vec::new(),
             verification_items,
             elapsed_secs: 0,
@@ -498,6 +537,14 @@ pub fn build_result_markdown(s: &SessionState) -> String {
         md.push('\n');
     }
 
+    if !s.endpoint_notes.is_empty() {
+        md.push_str("## Endpoint Discovery Notes\n\n");
+        for note in &s.endpoint_notes {
+            md.push_str(&format!("- {note}\n"));
+        }
+        md.push('\n');
+    }
+
     md.push_str("## Vulnerability Findings (Nuclei)\n\n");
     if s.nuclei_findings.is_empty() {
         md.push_str("No Nuclei findings recorded.\n\n");
@@ -508,6 +555,14 @@ pub fn build_result_markdown(s: &SessionState) -> String {
                 "| {} | `{}` | `{}` |\n",
                 nf.severity, nf.template_id, nf.matched_at
             ));
+        }
+        md.push('\n');
+    }
+
+    if !s.vuln_notes.is_empty() {
+        md.push_str("## Conditional CMS / Vulnerability Notes\n\n");
+        for note in &s.vuln_notes {
+            md.push_str(&format!("- {note}\n"));
         }
         md.push('\n');
     }
@@ -588,5 +643,24 @@ mod tests {
         assert!(has_fingerprint(&summary, "wordpress"));
         assert!(!has_fingerprint(&summary, "bitrix"));
         assert!(!has_fingerprint(&summary, "gitlab"));
+    }
+
+    #[test]
+    fn detects_finding_signals_for_stage5_selection() {
+        let nuclei = vec![NucleiFinding {
+            template_id: "ssrf-detect".into(),
+            name: "SSRF Check".into(),
+            severity: "high".into(),
+            matched_at: "http://t/proxy".into(),
+        }];
+        let eps = vec![FfufEndpoint {
+            status: 403,
+            length: 100,
+            path: "admin".into(),
+            url: "http://t/admin".into(),
+        }];
+        assert!(has_finding_signal(&nuclei, &[], &[], &eps, &["ssrf"]));
+        assert!(has_finding_signal(&nuclei, &[], &[], &eps, &["403", "waf"]));
+        assert!(!has_finding_signal(&nuclei, &[], &[], &eps, &["ssti", "jinja"]));
     }
 }

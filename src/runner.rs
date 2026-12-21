@@ -6,8 +6,8 @@ use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::model::{
-    classify_log_line, has_fingerprint, FfufEndpoint, LogLevel, NucleiFinding, StageId,
-    StepStatus, TailscaleState, NMAP_PORTS,
+    classify_log_line, has_finding_signal, has_fingerprint, FfufEndpoint, LogLevel, NucleiFinding,
+    StageId, StepStatus, TailscaleState, NMAP_PORTS,
 };
 use crate::parser::{extract_api_routes, parse_ffuf_json, parse_nuclei_jsonl, parse_tor_check};
 
@@ -32,7 +32,9 @@ pub enum RunnerEvent {
     ReconSummary(Vec<String>),
     FfufResults(Vec<FfufEndpoint>),
     MainJsRoutes(Vec<String>),
+    EndpointNotes(Vec<String>),
     NucleiResults(Vec<NucleiFinding>),
+    VulnNotes(Vec<String>),
     ManualFindings(Vec<String>),
     RequestTailscalePrompt(oneshot::Sender<bool>),
     RequestSudoPassword(oneshot::Sender<Option<String>>),
@@ -46,6 +48,9 @@ pub struct RunnerContext {
     pub tx: mpsc::UnboundedSender<RunnerEvent>,
     pub sudo_password: Option<String>,
     pub recon_summary: Vec<String>,
+    pub nuclei_findings: Vec<NucleiFinding>,
+    pub ffuf_endpoints: Vec<FfufEndpoint>,
+    pub main_js_routes: Vec<String>,
     pub aggressive_tests: bool,
     pub deep_cors: bool,
 }
@@ -544,6 +549,7 @@ async fn run_endpoint_discovery(ctx: &RunnerContext) {
     run_optional_tool(ctx, stage, 3, "proxychains4", &["paramspider", "-d", host_only], &mut ep_notes, "paramspider").await;
     run_optional_tool(ctx, stage, 4, "proxychains4", &["endabyss", "-u", &url], &mut ep_notes, "endabyss").await;
     run_optional_tool(ctx, stage, 5, "proxychains4", &["advanced-sitemap-parser", "-u", &url], &mut ep_notes, "sitemap").await;
+    let _ = ctx.tx.send(RunnerEvent::EndpointNotes(ep_notes));
 
     ctx.stage_status(stage, StepStatus::Done);
 }
@@ -613,6 +619,7 @@ async fn run_vuln_scanning(ctx: &RunnerContext) {
     } else {
         ctx.step(stage, 4, StepStatus::Skipped, Some("No GitLab".into()));
     }
+    let _ = ctx.tx.send(RunnerEvent::VulnNotes(cms_notes));
 
     ctx.stage_status(stage, StepStatus::Done);
 }
@@ -725,20 +732,79 @@ async fn run_manual_tests(ctx: &RunnerContext) {
         ctx.step(stage, 4, StepStatus::Skipped, Some("Needs --deep-cors".into()));
     }
 
-    run_optional_tool(ctx, stage, 5, "proxychains4", &["ssrfmap", "-r", &url], &mut manual_notes, "ssrfmap").await;
-    // SSTImap runs in predetermined non-interactive mode by default (explicitly omitting `-i` interactive flag).
-    run_optional_tool(ctx, stage, 6, "proxychains4", &["sstimap", "-u", &url], &mut manual_notes, "sstimap").await;
-    run_optional_tool(ctx, stage, 7, "proxychains4", &["xsrfprobe", "-u", &url, "--crawl"], &mut manual_notes, "xsrfprobe").await;
-    run_optional_tool(ctx, stage, 8, "proxychains4", &["rcekit", "-u", &url], &mut manual_notes, "rcekit").await;
-    run_optional_tool(ctx, stage, 9, "waf-bypass", &["--host", &url, "--proxy", "socks5://127.0.0.1:9050"], &mut manual_notes, "waf-bypass").await;
-    run_optional_tool(ctx, stage, 10, "proxychains4", &["smuggler", "-u", &url], &mut manual_notes, "smuggler").await;
+    // Finding-driven verification tool selection (or --aggressive-tests to run all)
+    let ssrf_sig = ctx.aggressive_tests
+        || has_finding_signal(&ctx.nuclei_findings, &ctx.recon_summary, &ctx.main_js_routes, &ctx.ffuf_endpoints, &["ssrf", "redirect", "proxy", "webhook", "fetch"]);
+    if ssrf_sig {
+        ctx.log(stage, LogLevel::Info, "Selected SSRFmap based on SSRF/URL-fetch signal");
+        run_optional_tool(ctx, stage, 5, "proxychains4", &["ssrfmap", "-r", &url], &mut manual_notes, "ssrfmap").await;
+    } else {
+        ctx.step(stage, 5, StepStatus::Skipped, Some("No SSRF signal".into()));
+    }
+
+    let ssti_sig = ctx.aggressive_tests
+        || has_finding_signal(&ctx.nuclei_findings, &ctx.recon_summary, &ctx.main_js_routes, &ctx.ffuf_endpoints, &["ssti", "template", "jinja", "twig", "freemarker"]);
+    if ssti_sig {
+        ctx.log(stage, LogLevel::Info, "Selected SSTImap based on template/SSTI signal");
+        // SSTImap runs in predetermined non-interactive mode by default (explicitly omitting `-i` interactive flag).
+        run_optional_tool(ctx, stage, 6, "proxychains4", &["sstimap", "-u", &url], &mut manual_notes, "sstimap").await;
+    } else {
+        ctx.step(stage, 6, StepStatus::Skipped, Some("No SSTI signal".into()));
+    }
+
+    let csrf_sig = ctx.aggressive_tests
+        || has_finding_signal(&ctx.nuclei_findings, &ctx.recon_summary, &ctx.main_js_routes, &ctx.ffuf_endpoints, &["csrf", "xsrf", "cookie", "form", "whoami"]);
+    if csrf_sig {
+        ctx.log(stage, LogLevel::Info, "Selected XSRFProbe based on CSRF/session signal");
+        run_optional_tool(ctx, stage, 7, "proxychains4", &["xsrfprobe", "-u", &url, "--crawl"], &mut manual_notes, "xsrfprobe").await;
+    } else {
+        ctx.step(stage, 7, StepStatus::Skipped, Some("No CSRF signal".into()));
+    }
+
+    let rce_sig = ctx.aggressive_tests
+        || has_finding_signal(&ctx.nuclei_findings, &ctx.recon_summary, &ctx.main_js_routes, &ctx.ffuf_endpoints, &["rce", "command", "exec", "cmd", "shell", "eval"]);
+    if rce_sig {
+        ctx.log(stage, LogLevel::Info, "Selected rcekit + commix based on RCE/command-injection signal");
+        run_optional_tool(ctx, stage, 8, "proxychains4", &["rcekit", "-u", &url], &mut manual_notes, "rcekit").await;
+        run_optional_tool(ctx, stage, 9, "commix", &["--batch", "--tor", "--tor-type=SOCKS5", "-u", &url], &mut manual_notes, "commix").await;
+    } else {
+        ctx.step(stage, 8, StepStatus::Skipped, Some("No RCE signal".into()));
+        ctx.step(stage, 9, StepStatus::Skipped, Some("No cmdi signal".into()));
+    }
+
+    let lfi_sig = ctx.aggressive_tests
+        || has_finding_signal(&ctx.nuclei_findings, &ctx.recon_summary, &ctx.main_js_routes, &ctx.ffuf_endpoints, &["lfi", "traversal", "redirect", "crlf", "sqli", "xss"]);
+    if lfi_sig {
+        ctx.log(stage, LogLevel::Info, "Selected waymap based on LFI/traversal/web-vuln signal");
+        run_optional_tool(ctx, stage, 10, "proxychains4", &["waymap", "-u", &url], &mut manual_notes, "waymap").await;
+    } else {
+        ctx.step(stage, 10, StepStatus::Skipped, Some("No web-vuln signal".into()));
+    }
+
+    let waf_sig = ctx.aggressive_tests
+        || has_finding_signal(&ctx.nuclei_findings, &ctx.recon_summary, &ctx.main_js_routes, &ctx.ffuf_endpoints, &["403", "waf", "cloudflare", "aws", "blocked"]);
+    if waf_sig {
+        ctx.log(stage, LogLevel::Info, "Selected waf-bypass based on WAF/403 signal");
+        run_optional_tool(ctx, stage, 11, "waf-bypass", &["--host", &url, "--proxy", "socks5://127.0.0.1:9050"], &mut manual_notes, "waf-bypass").await;
+    } else {
+        ctx.step(stage, 11, StepStatus::Skipped, Some("No WAF signal".into()));
+    }
+
+    let smuggle_sig = ctx.aggressive_tests
+        || has_finding_signal(&ctx.nuclei_findings, &ctx.recon_summary, &ctx.main_js_routes, &ctx.ffuf_endpoints, &["smuggl", "desync", "nginx", "alb", "haproxy"]);
+    if smuggle_sig {
+        ctx.log(stage, LogLevel::Info, "Selected smuggler based on proxy/ALB/Nginx signal");
+        run_optional_tool(ctx, stage, 12, "proxychains4", &["smuggler", "-u", &url], &mut manual_notes, "smuggler").await;
+    } else {
+        ctx.step(stage, 12, StepStatus::Skipped, Some("No smuggling signal".into()));
+    }
 
     if ctx.aggressive_tests {
-        run_optional_tool(ctx, stage, 11, "proxychains4", &["api-attack-simulator", "-u", &url], &mut manual_notes, "api-attack-sim").await;
-        run_optional_tool(ctx, stage, 12, "proxychains4", &["ratelimit-tester", "-u", &url], &mut manual_notes, "ratelimit-tester").await;
+        run_optional_tool(ctx, stage, 13, "proxychains4", &["api-attack-simulator", "-u", &url], &mut manual_notes, "api-attack-sim").await;
+        run_optional_tool(ctx, stage, 14, "proxychains4", &["ratelimit-tester", "-u", &url], &mut manual_notes, "ratelimit-tester").await;
     } else {
-        ctx.step(stage, 11, StepStatus::Skipped, Some("Needs --aggressive-tests".into()));
-        ctx.step(stage, 12, StepStatus::Skipped, Some("Needs --aggressive-tests".into()));
+        ctx.step(stage, 13, StepStatus::Skipped, Some("Needs --aggressive-tests".into()));
+        ctx.step(stage, 14, StepStatus::Skipped, Some("Needs --aggressive-tests".into()));
     }
 
     let _ = ctx.tx.send(RunnerEvent::ManualFindings(manual_notes));

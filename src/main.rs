@@ -1201,8 +1201,16 @@ fn apply_runner_event(
             session.main_js_routes = routes;
             let _ = save_session(session);
         }
+        RunnerEvent::EndpointNotes(notes) => {
+            session.endpoint_notes = notes;
+            let _ = save_session(session);
+        }
         RunnerEvent::NucleiResults(findings) => {
             session.nuclei_findings = findings;
+            let _ = save_session(session);
+        }
+        RunnerEvent::VulnNotes(notes) => {
+            session.vuln_notes = notes;
             let _ = save_session(session);
         }
         RunnerEvent::ManualFindings(notes) => {
@@ -1276,6 +1284,9 @@ fn spawn_stage(
         tx,
         sudo_password,
         recon_summary: session.recon_summary.clone(),
+        nuclei_findings: session.nuclei_findings.clone(),
+        ffuf_endpoints: session.ffuf_endpoints.clone(),
+        main_js_routes: session.main_js_routes.clone(),
         aggressive_tests: session.aggressive_tests,
         deep_cors: session.deep_cors,
     };
