@@ -1259,9 +1259,18 @@ fn apply_runner_event(
                     *active_task = Some(spawn_stage(session, next_st, tx.clone(), sudo_cached.clone()));
                 }
             } else if done_stage == StageId::ManualTests {
+                let path = PathBuf::from(&session.scan_dir).join("result.md");
+                if let Some(parent) = path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let md = build_result_markdown(session);
+                let notice = match std::fs::write(&path, md) {
+                    Ok(()) => Some(format!("Auto-saved report to {}", path.display())),
+                    Err(e) => Some(format!("Auto-save failed: {e}")),
+                };
                 if is_foreground {
                     *results_scroll = 0;
-                    *save_notice = None;
+                    *save_notice = notice;
                     *show_results = true;
                 }
                 let _ = save_session(session);

@@ -1167,6 +1167,9 @@ fn render_results_pane(
     for route in session.main_js_routes.iter().take(15) {
         lines.push(Line::from(Span::styled(format!("   [JS] {route}"), Style::default().fg(ACCENT_CYAN))));
     }
+    for note in &session.endpoint_notes {
+        lines.push(Line::from(Span::styled(format!("   [EP] {note}"), Style::default().fg(FG_PRIMARY))));
+    }
     lines.push(Line::from(""));
 
     lines.push(Line::from(Span::styled(
@@ -1188,6 +1191,9 @@ fn render_results_pane(
                 Span::styled(nf.matched_at.clone(), Style::default().fg(ACCENT_CYAN)),
             ]));
         }
+    }
+    for note in &session.vuln_notes {
+        lines.push(Line::from(Span::styled(format!("   [CMS] {note}"), Style::default().fg(ACCENT_AMBER))));
     }
     lines.push(Line::from(""));
 
@@ -1234,7 +1240,7 @@ fn render_results_pane(
     f.render_widget(
         Paragraph::new(Line::from(Span::styled(
             format!(
-                " Save result.md to {}/result.md? [y] Yes  [p] Custom path  [j/k/Wheel] Scroll  [Tab] Logs",
+                " Auto-saved to {}/result.md | [p] Save As  [j/k/Wheel] Scroll  [Tab] Logs",
                 session.scan_dir
             ),
             Style::default().fg(ACCENT_AMBER),
